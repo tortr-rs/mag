@@ -26,7 +26,7 @@
 #include <sys/wait.h>
 #endif
 
-#define VERSION "0.7.4"
+#define VERSION "0.7.5"
 
 static const char *prog = "mag";
 static const char *root = "";                   /* MAG_ROOT without the trailing slash, "" is / */
@@ -5072,6 +5072,7 @@ int main(int argc, char **argv)
 {
     const char *r = getenv("MAG_ROOT");
     int i = 1, rc;
+    umask(022); /* a 077 umask under doas left the caches hooks make (mime, fonts) root-only */
     if (r && strcmp(r, "/")) { char *rr = xstrdup(r), *s = rr + strlen(rr); while (s > rr + 1 && s[-1] == '/') *--s = 0; root = rr; }
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
         const char *o;
