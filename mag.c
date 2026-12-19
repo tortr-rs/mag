@@ -26,7 +26,7 @@
 #include <sys/wait.h>
 #endif
 
-#define VERSION "0.7.5"
+#define VERSION "0.8"
 
 static const char *prog = "mag";
 static const char *root = "";                   /* MAG_ROOT without the trailing slash, "" is / */
@@ -888,6 +888,284 @@ out:
     return bad;
 }
 
+/* ---- xz: LZMA2 in the .xz container, for Debian's and Fedora's packages and Gentoo's snapshot ---- */
+
+struct lzlen { uint16_t choice, choice2, low[16][8], mid[16][8], high[256]; };
+struct lzp {
+    uint16_t is_match[12][16], is_rep[12], is_rep0[12], is_rep1[12], is_rep2[12], is_rep0_long[12][16];
+    uint16_t slot[4][64], special[114], align[16];
+    struct lzlen mlen, rlen;
+    uint16_t lit[0x300 << 4];
+};
+struct lz {
+    struct in *in;
+    uint32_t range, code, rep[4], pending;
+    int lc, lp, pb, state, bad;
+    unsigned char *dict;
+    size_t dsize, dpos, flushed;
+    uint64_t total;
+    outfn *out;
+    void *ctx;
+    struct lzp p;
+};
+
+static void lz_norm(struct lz *z)
+{
+    if (z->range < 1u << 24) {
+        int c = in_byte(z->in);
+        if (c < 0) { z->bad = 1; c = 0; }
+        z->range <<= 8;
+        z->code = z->code << 8 | c;
+    }
+}
+
+static int lz_bit(struct lz *z, uint16_t *p)
+{
+    uint32_t bound;
+    lz_norm(z);
+    bound = (z->range >> 11) * *p;
+    if (z->code < bound) { z->range = bound; *p += (2048 - *p) >> 5; return 0; }
+    z->range -= bound; z->code -= bound; *p -= *p >> 5;
+    return 1;
+}
+
+static uint32_t lz_direct(struct lz *z, int n)
+{
+    uint32_t v = 0;
+    while (n-- > 0) {
+        lz_norm(z);
+        z->range >>= 1;
+        v <<= 1;
+        if (z->code >= z->range) { z->code -= z->range; v |= 1; }
+    }
+    return v;
+}
+
+static uint32_t lz_tree(struct lz *z, uint16_t *p, int n)
+{
+    uint32_t m = 1;
+    int i;
+    for (i = 0; i < n; i++) m = m << 1 | lz_bit(z, &p[m]);
+    return m - (1u << n);
+}
+
+static uint32_t lz_rtree(struct lz *z, uint16_t *p, int n)
+{
+    uint32_t m = 1, v = 0;
+    int i;
+    for (i = 0; i < n; i++) { uint32_t b = lz_bit(z, &p[m]); m = m << 1 | b; v |= b << i; }
+    return v;
+}
+
+static void lz_flush(struct lz *z)
+{
+    if (z->dpos > z->flushed) z->out(z->ctx, z->dict + z->flushed, z->dpos - z->flushed);
+    z->flushed = z->dpos;
+}
+
+static void lz_put(struct lz *z, unsigned char c)
+{
+    z->dict[z->dpos++] = c;
+    z->total++;
+    if (z->dpos == z->dsize) { lz_flush(z); z->dpos = z->flushed = 0; }
+}
+
+/* the byte dist+1 back */
+static unsigned char lz_get(const struct lz *z, uint32_t dist)
+{
+    return z->dict[z->dpos > dist ? z->dpos - dist - 1 : z->dpos + z->dsize - dist - 1];
+}
+
+static void lz_reset(struct lz *z)
+{
+    uint16_t *q = (uint16_t *)&z->p;
+    size_t i;
+    for (i = 0; i < sizeof z->p / sizeof *q; i++) q[i] = 1024;
+    z->state = 0; z->rep[0] = z->rep[1] = z->rep[2] = z->rep[3] = 0; z->pending = 0;
+}
+
+static uint32_t lz_len(struct lz *z, struct lzlen *l, uint32_t ps)
+{
+    if (!lz_bit(z, &l->choice)) return 2 + lz_tree(z, l->low[ps], 3);
+    if (!lz_bit(z, &l->choice2)) return 10 + lz_tree(z, l->mid[ps], 3);
+    return 18 + lz_tree(z, l->high, 8);
+}
+
+static void lz_copy(struct lz *z, uint32_t len, uint64_t *left)
+{
+    while (len && *left) { lz_put(z, lz_get(z, z->rep[0])); len--; (*left)--; }
+    z->pending = len;
+}
+
+/* one LZMA chunk of LZMA2: its range coder starts afresh, the state goes on unless the chunk reset it */
+static int lz_chunk(struct lz *z, uint64_t unpacked)
+{
+    uint64_t left = unpacked;
+    int i;
+    if (in_byte(z->in) != 0) return -1;
+    z->code = 0; z->range = 0xffffffff;
+    for (i = 0; i < 4; i++) { int c = in_byte(z->in); if (c < 0) return -1; z->code = z->code << 8 | c; }
+    if (z->pending) lz_copy(z, z->pending, &left);
+    while (left && !z->bad) {
+        uint32_t ps = z->total & ((1u << z->pb) - 1), len;
+        if (!lz_bit(z, &z->p.is_match[z->state][ps])) {
+            unsigned prev = z->total ? lz_get(z, 0) : 0;
+            uint16_t *pr = z->p.lit + 0x300 * (((z->total & ((1u << z->lp) - 1)) << z->lc) + (prev >> (8 - z->lc)));
+            uint32_t s = 1;
+            if (z->state >= 7) {
+                uint32_t mb = z->rep[0] < z->total ? lz_get(z, z->rep[0]) : 0;
+                do {
+                    uint32_t m = mb >> 7 & 1, b;
+                    mb <<= 1;
+                    b = lz_bit(z, &pr[0x100 + (m << 8) + s]);
+                    s = s << 1 | b;
+                    if (m != b) break;
+                } while (s < 0x100);
+            }
+            while (s < 0x100) s = s << 1 | lz_bit(z, &pr[s]);
+            lz_put(z, s & 0xff);
+            left--;
+            z->state = z->state < 4 ? 0 : z->state < 10 ? z->state - 3 : z->state - 6;
+            continue;
+        }
+        if (!lz_bit(z, &z->p.is_rep[z->state])) {
+            uint32_t lps, slot, d;
+            z->rep[3] = z->rep[2]; z->rep[2] = z->rep[1]; z->rep[1] = z->rep[0];
+            len = lz_len(z, &z->p.mlen, ps);
+            z->state = z->state < 7 ? 7 : 10;
+            lps = len - 2 < 3 ? len - 2 : 3;
+            slot = lz_tree(z, z->p.slot[lps], 6);
+            if (slot < 4) d = slot;
+            else {
+                int nb = (slot >> 1) - 1;
+                d = (2 | (slot & 1)) << nb;
+                if (slot < 14) d += lz_rtree(z, z->p.special + d - slot - 1, nb);
+                else { d += lz_direct(z, nb - 4) << 4; d += lz_rtree(z, z->p.align, 4); }
+            }
+            z->rep[0] = d;
+        } else {
+            if (!lz_bit(z, &z->p.is_rep0[z->state])) {
+                if (!lz_bit(z, &z->p.is_rep0_long[z->state][ps])) {
+                    z->state = z->state < 7 ? 9 : 11;
+                    if (!z->total) return -1;
+                    lz_put(z, lz_get(z, z->rep[0]));
+                    left--;
+                    continue;
+                }
+            } else {
+                uint32_t d;
+                if (!lz_bit(z, &z->p.is_rep1[z->state])) d = z->rep[1];
+                else {
+                    if (!lz_bit(z, &z->p.is_rep2[z->state])) d = z->rep[2];
+                    else { d = z->rep[3]; z->rep[3] = z->rep[2]; }
+                    z->rep[2] = z->rep[1];
+                }
+                z->rep[1] = z->rep[0]; z->rep[0] = d;
+            }
+            len = lz_len(z, &z->p.rlen, ps);
+            z->state = z->state < 7 ? 8 : 11;
+        }
+        if (z->rep[0] >= z->total || z->rep[0] >= z->dsize) return -1;
+        lz_copy(z, len, &left);
+    }
+    return z->bad ? -1 : 0;
+}
+
+static int xz_varint(struct in *r, uint64_t *v)
+{
+    int i, c;
+    *v = 0;
+    for (i = 0; i < 9; i++) {
+        if ((c = in_byte(r)) < 0) return -1;
+        *v |= (uint64_t)(c & 0x7f) << (7 * i);
+        if (!(c & 0x80)) return 0;
+    }
+    return -1;
+}
+
+static int unxz(struct in *r, outfn *out, void *ctx)
+{
+    static const unsigned char magic[6] = { 0xfd, '7', 'z', 'X', 'Z', 0 };
+    struct lz *z;
+    int i, c, check, bad = -1;
+    for (i = 0; i < 6; i++) if (in_byte(r) != magic[i]) return -1;
+    in_byte(r);
+    check = in_byte(r) & 15;
+    for (i = 0; i < 4; i++) in_byte(r);
+    z = xmalloc(sizeof *z);
+    memset(z, 0, sizeof *z);
+    z->in = r; z->out = out; z->ctx = ctx;
+    for (;;) {
+        off_t start = in_tell(r), data;
+        int hs = in_byte(r), flags, nf, props = -1;
+        uint64_t v, dsize;
+        if (hs < 0) goto done;
+        if (hs == 0) {                            /* the index, and the stream's footer after it */
+            uint64_t n, a, b;
+            if (xz_varint(r, &n)) goto done;
+            while (n--) if (xz_varint(r, &a) || xz_varint(r, &b)) goto done;
+            while ((in_tell(r) - start) % 4) in_byte(r);
+            for (i = 0; i < 4 + 12; i++) if (in_byte(r) < 0) goto done;
+            bad = 0;
+            break;
+        }
+        hs = (hs + 1) * 4;
+        flags = in_byte(r);
+        nf = (flags & 3) + 1;
+        if ((flags & 0x40) && xz_varint(r, &v)) goto done;
+        if ((flags & 0x80) && xz_varint(r, &v)) goto done;
+        for (i = 0; i < nf; i++) {
+            uint64_t id, psz;
+            if (xz_varint(r, &id) || xz_varint(r, &psz)) goto done;
+            if (id == 0x21 && psz == 1) props = in_byte(r);
+            else { say("xz: a filter mag does not have (%llu)", (unsigned long long)id); goto done; }
+        }
+        while (in_tell(r) < start + hs) if (in_byte(r) < 0) goto done;
+        if (props < 0 || props > 40) goto done;
+        dsize = props == 40 ? 0xffffffffu : (uint64_t)(2 | (props & 1)) << (props / 2 + 11);
+        if (dsize > (uint64_t)1 << 30) { say("xz: a dictionary of %llu MiB is too big", (unsigned long long)(dsize >> 20)); goto done; }
+        if (dsize < 4096) dsize = 4096;
+        if (dsize > z->dsize) { free(z->dict); z->dict = xmalloc(dsize); z->dsize = dsize; }
+        z->dpos = z->flushed = 0; z->total = 0;
+        data = in_tell(r);
+        while ((c = in_byte(r)) != 0) {
+            if (c < 0) goto done;
+            if (c == 1 || c == 2) {               /* stored */
+                int h = in_byte(r), l = in_byte(r);
+                uint32_t n;
+                if (h < 0 || l < 0) goto done;
+                if (c == 1) { lz_flush(z); z->dpos = z->flushed = 0; z->total = 0; }
+                for (n = (h << 8 | l) + 1; n; n--) { int b = in_byte(r); if (b < 0) goto done; lz_put(z, b); }
+            } else if (c >= 0x80) {
+                int u1 = in_byte(r), u2 = in_byte(r), p1 = in_byte(r), p2 = in_byte(r), reset = c >> 5 & 3;
+                uint64_t unpacked = ((uint64_t)(c & 0x1f) << 16) + (u1 << 8) + u2 + 1;
+                off_t at;
+                uint32_t packed = (p1 << 8 | p2) + 1;
+                if (u2 < 0 || p2 < 0) goto done;
+                if (reset == 3) { lz_flush(z); z->dpos = z->flushed = 0; z->total = 0; }
+                if (reset >= 2) {
+                    int pr = in_byte(r);
+                    if (pr < 0 || pr >= 9 * 5 * 5) goto done;
+                    z->lc = pr % 9; pr /= 9; z->lp = pr % 5; z->pb = pr / 5;
+                    if (z->lc + z->lp > 4) goto done;
+                }
+                if (reset >= 1) lz_reset(z);
+                at = in_tell(r);
+                if (lz_chunk(z, unpacked)) goto done;
+                if (in_tell(r) > at + (off_t)packed) goto done;
+                while (in_tell(r) < at + (off_t)packed) if (in_byte(r) < 0) goto done;
+            } else goto done;
+        }
+        lz_flush(z);
+        while ((in_tell(r) - data) % 4) in_byte(r);
+        for (i = 0; i < (check ? 4 << ((check - 1) / 3) : 0); i++) if (in_byte(r) < 0) goto done;
+    }
+done:
+    free(z->dict);
+    free(z);
+    return bad;
+}
+
 struct buf { unsigned char *p; size_t n, cap; };
 
 static void buf_add(struct buf *b, const void *d, size_t n)
@@ -913,6 +1191,7 @@ struct tar {
     unsigned mode, uid, gid;
     char uname[33], gname[33];
     const char *dir;            /* unpack here; NULL keeps the files in ents instead */
+    const char *keep;           /* with no dir: only the files with this in their name */
     struct ent *ents;
     int nents;
 };
@@ -994,7 +1273,7 @@ static void tar_entry(struct tar *t, const char *name, const char *ln)
     t->what = 0;
     if (!rel) return;
     if (!t->dir) {
-        if (file) {
+        if (file && (!t->keep || strstr(rel, t->keep))) {
             t->ents = xrealloc(t->ents, (t->nents + 1) * sizeof *t->ents);
             t->ents[t->nents].name = rel;
             memset(&t->ents[t->nents].data, 0, sizeof t->ents[t->nents].data);
@@ -1341,13 +1620,13 @@ static int ed25519_ok(const unsigned char *sig, const unsigned char *pk, const c
 /* the .gpg keyrings in mag's keys and the ones packages put in /usr/share/pacman/keyrings, without the revoked keys */
 static void pgp_load(void)
 {
-    char *dirs[2], *rev = fmt("%s/usr/share/pacman/keyrings", root), *c = confdir();
+    char *dirs[3], *rev = fmt("%s/usr/share/pacman/keyrings", root), *c = confdir();
     struct list revoked = { 0 };
     int i;
     DIR *d;
     struct dirent *e;
     if (pgploaded++) return;
-    dirs[0] = fmt("%s/keys", c); dirs[1] = rev;
+    dirs[0] = fmt("%s/keys", c); dirs[1] = rev; dirs[2] = fmt("%s/usr/share/keyrings", root);   /* Debian's and Ubuntu's keyring packages put theirs there */
     free(c);
     if ((d = opendir(rev))) {
         while ((e = readdir(d))) {
@@ -1364,16 +1643,17 @@ static void pgp_load(void)
         }
         closedir(d);
     }
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 3; i++) {
         if (!(d = opendir(dirs[i]))) continue;
         while ((e = readdir(d))) {
             size_t l = strlen(e->d_name);
-            if (l > 4 && !strcmp(e->d_name + l - 4, ".gpg")) { char *f = fmt("%s/%s", dirs[i], e->d_name); pgp_keyring(f, &revoked); free(f); }
+            /* a keyring of removed keys (Debian ships one next to the others) is the opposite of trust */
+            if (l > 4 && !strcmp(e->d_name + l - 4, ".gpg") && !strstr(e->d_name, "removed")) { char *f = fmt("%s/%s", dirs[i], e->d_name); pgp_keyring(f, &revoked); free(f); }
         }
         closedir(d);
     }
     list_free(&revoked);
-    free(dirs[0]); free(dirs[1]);
+    free(dirs[0]); free(dirs[1]); free(dirs[2]);
 }
 
 /* sig is a binary OpenPGP signature of the file: 0 good, -1 bad, 1 no key for it */
@@ -1648,7 +1928,7 @@ static int ed25519_ok(const unsigned char *sig, const unsigned char *pk, const c
 
 /* ---- the repos ---- */
 
-struct pkg { char *name, *ver, *desc, *csum, *deps, *prov, *size, *isize, *iif, *file, *sig, *mdeps, *base; int prio, repo; };
+struct pkg { char *name, *ver, *desc, *csum, *deps, *prov, *size, *isize, *iif, *file, *sig, *mdeps, *base, *recipe, *urls; int prio, repo; };
 struct prov { char *key, *ver; struct pkg *p; };
 
 static struct pkg *pkgs;
@@ -1657,9 +1937,12 @@ static struct prov *provs;
 static int nprovs;
 static struct list repo_urls;
 static int *kinds;
-enum { APK, CRUX, VOID, EXHERBO, PACMAN, AUR };
-static const char *const kind_name[] = { "", "crux", "void", "exherbo", "pacman", "aur" };
-#define BUILT(k) ((k) != APK && (k) != PACMAN)
+enum { APK, CRUX, VOID, EXHERBO, PACMAN, AUR, DEB, RPM, GENTOO, PKGSRC, FREEBSD, DFLY, OPENBSD, NKINDS };
+static const char *const kind_name[] = { "", "crux", "void", "exherbo", "pacman", "aur", "deb", "rpm", "gentoo", "pkgsrc", "freebsd", "dragonfly", "openbsd" };
+#define BUILT(k) ((k) == CRUX || (k) == VOID || (k) == EXHERBO || (k) == AUR)
+/* other systems' packages: deb and rpm install alone when asked for by name, the rest is only listed */
+#define OTHER(k) ((k) >= DEB)
+#define LISTED(k) ((k) >= GENTOO)
 /* pacman's version order once a repo is a pacman one: a machine is one or the other */
 static int alpm_order;
 
@@ -1702,14 +1985,14 @@ static void load_repos(void)
         if (!*line || *line == '#') continue;
         kinds = xrealloc(kinds, (repo_urls.n + 1) * sizeof *kinds);
         kinds[repo_urls.n] = APK;
-        for (k = CRUX; k <= AUR; k++) {
+        for (k = CRUX; k < NKINDS; k++) {
             size_t n = strlen(kind_name[k]);
             if (!strncmp(line, kind_name[k], n) && (line[n] == ' ' || line[n] == '\t')) {
                 for (kinds[repo_urls.n] = k, line += n; *line == ' ' || *line == '\t'; line++) {}
                 break;
             }
         }
-        if (kinds[repo_urls.n] >= PACMAN) alpm_order = 1;
+        if (kinds[repo_urls.n] == PACMAN || kinds[repo_urls.n] == AUR) alpm_order = 1;
         push(&repo_urls, xstrdup(line));
     }
     free(t); free(f); free(d);
@@ -2030,6 +2313,8 @@ static void parse_index(char *t, int repo)
         case 'G': p.sig = line + 2; break;
         case 'M': p.mdeps = line + 2; break;
         case 'B': p.base = line + 2; break;
+        case 'R': p.recipe = line + 2; break;
+        case 'U': p.urls = line + 2; break;
         }
     }
 }
@@ -2248,6 +2533,11 @@ static void prefer_deps(const char *name)
     list_free(&w);
 }
 
+/* other systems' packages only count when asked for by name, never for a dependency */
+static int allow_foreign;
+static struct pkg **forced;
+static int nforced;
+
 static struct pkg *pick(const struct dep *d)
 {
     struct pkg *best = NULL;
@@ -2257,12 +2547,13 @@ static struct pkg *pick(const struct dep *d)
     for (i = lo; i < hi; i++) {
         struct pkg *p = provs[i].p;
         int named, bnamed;
-        if (!dep_ok(d, provs[i].ver)) continue;
+        if (!dep_ok(d, provs[i].ver) || (OTHER(kinds[p->repo]) && !allow_foreign)) continue;
         if (!best) { best = p; continue; }
         named = !strcmp(p->name, d->key); bnamed = !strcmp(best->name, d->key);
         if (named != bnamed) { if (named) best = p; continue; }
         named = has(&prefer, p->name) || installed(p->name); bnamed = has(&prefer, best->name) || installed(best->name);
         if (named != bnamed) { if (named) best = p; continue; }
+        if (LISTED(kinds[p->repo]) != LISTED(kinds[best->repo])) { if (!LISTED(kinds[p->repo])) best = p; continue; }
         if (p->prio != best->prio) { if (p->prio > best->prio) best = p; continue; }
         /* the same name in two repos: apk takes the newest, pacman the first repo that has it */
         if (!strcmp(p->name, best->name) && !alpm_order ? vercmp(p->ver, best->ver) > 0 : p->repo < best->repo) best = p;
@@ -2286,7 +2577,9 @@ static struct pkg *newest(const char *name)
 {
     struct dep d;
     struct pkg *p;
+    int i;
     dep_parse(name, &d);
+    for (i = 0; i < nforced; i++) if (!strcmp(forced[i]->name, d.key)) return forced[i];
     if (has(&from_ports, d.key) && (p = port_of(d.key))) return p;
     p = pick(&d);
     return p && !strcmp(p->name, d.key) ? p : NULL;
@@ -3886,7 +4179,7 @@ static int unpack_any(struct in *r, outfn *out, void *ctx)
     int c = in_byte(r);
     if (c < 0) return -1;
     r->pos--;
-    return c == 0x1f ? gunzip(r, out, ctx) : c == 0x28 ? unzstd(r, out, ctx) : -1;
+    return c == 0x1f ? gunzip(r, out, ctx) : c == 0x28 ? unzstd(r, out, ctx) : c == 0xfd ? unxz(r, out, ctx) : -1;
 }
 
 /* the database's name: .../system/os is system.db */
@@ -4192,12 +4485,1066 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     free(built); free(outd); free(top); free(dir); free(tgz); free(url); free(in);
 }
 
+/* ---- other systems' repos: Debian and Fedora packages installed whole and alone, Gentoo and the BSDs listed ---- */
+
+/* signatures in a file one after another, like Debian's Release.gpg: good if any is, armored or not */
+static int pgp_verify_any(const char *file, unsigned char *sig, size_t n)
+{
+    unsigned char *bin = NULL;
+    const unsigned char *p, *b, *s;
+    size_t len;
+    int res = 1, v;
+    if (n > 10 && !memcmp(sig, "-----BEGIN", 10)) { bin = dearmor((char *)sig, &n); sig = bin; }
+    for (p = sig; p < sig + n; ) {
+        s = p;
+        if (pgp_packet(&p, sig + n, &b, &len) < 0 || p <= s) break;
+        if ((v = pgp_verify(file, s, p - s)) == 0) { res = 0; break; }
+        if (v < 0) res = -1;
+    }
+    free(bin);
+    return res;
+}
+
+static const char *deb_arch(void)
+{
+    static const char *map[][2] = { { "x86_64", "amd64" }, { "x86", "i386" }, { "aarch64", "arm64" }, { "armv7", "armhf" }, { "ppc64le", "ppc64el" }, { NULL, NULL } };
+    int i;
+    for (i = 0; map[i][0]; i++) if (!strcmp(arch, map[i][0])) return map[i][1];
+    return arch;
+}
+
+static const char *rpm_arch(void) { return !strcmp(arch, "x86") ? "i686" : arch; }
+
+/* a field of a Debian paragraph, its first line */
+static char *deb_field(const char *t, const char *key)
+{
+    size_t kl = strlen(key);
+    const char *s = t;
+    while (s && *s) {
+        if (!strncmp(s, key, kl) && s[kl] == ':') {
+            s += kl + 1;
+            while (*s == ' ' || *s == '\t') s++;
+            return xstrndup(s, strcspn(s, "\n"));
+        }
+        if ((s = strchr(s, '\n'))) s++;
+    }
+    return NULL;
+}
+
+/* "libc6 (>= 2.34), libfoo | libbar [amd64]" as "libc6 libfoo|libbar": the names, to show */
+static char *deb_deps(const char *a, const char *b)
+{
+    struct buf o = { 0 };
+    const char *srcs[2] = { a, b }, *s;
+    int i, sep = 0;
+    char c, skip = 0;
+    buf_add(&o, "", 0);
+    for (i = 0; i < 2; i++) {
+        if (!srcs[i]) continue;
+        sep = o.n > 0;
+        for (s = srcs[i]; (c = *s); s++) {
+            if (skip) { if (c == skip) skip = 0; continue; }
+            if (c == '(') { skip = ')'; continue; }
+            if (c == '[') { skip = ']'; continue; }
+            if (c == '<') { skip = '>'; continue; }
+            if (c == ',') { sep = 1; continue; }
+            if (c == '|') { buf_add(&o, "|", 1); sep = 0; continue; }
+            if (c == ' ' || c == '\t' || c == '\n') continue;
+            if (sep && o.n) buf_add(&o, " ", 1);
+            sep = 0;
+            buf_add(&o, &c, 1);
+        }
+    }
+    if (!o.n) { free(o.p); return NULL; }
+    return (char *)o.p;
+}
+
+static void deb_entry(struct buf *b, const char *t)
+{
+    char *name = deb_field(t, "Package"), *ver = deb_field(t, "Version"), *desc = deb_field(t, "Description"), *file = deb_field(t, "Filename"),
+         *sum = deb_field(t, "SHA256"), *size = deb_field(t, "Size"), *isz = deb_field(t, "Installed-Size"), *dep = deb_field(t, "Depends"),
+         *pre = deb_field(t, "Pre-Depends"), *prov = deb_field(t, "Provides"), *deps = deb_deps(pre, dep), *provs = deb_deps(prov, NULL), *is = NULL;
+    if (isz) is = fmt("%lld", atoll(isz) * 1024);
+    if (name && ver && file && sum) {
+        field(b, 'P', name); field(b, 'V', ver); field(b, 'T', desc); field(b, 'F', file); field(b, 'C', sum);
+        field(b, 'S', size); field(b, 'I', is); field(b, 'D', deps); field(b, 'p', provs);
+        buf_add(b, "\n", 1);
+    }
+    free(name); free(ver); free(desc); free(file); free(sum); free(size); free(isz); free(dep); free(pre); free(prov); free(deps); free(provs); free(is);
+}
+
+/* the sha256 Release gives for path */
+static char *release_sum(const char *rel, const char *path)
+{
+    const char *s = strstr(rel, "\nSHA256:");
+    size_t pl = strlen(path);
+    if (!s) return NULL;
+    for (s = strchr(s + 1, '\n'); s && s[1] == ' '; s = strchr(s + 1, '\n')) {
+        char h[65], sz[24], p[512];
+        if (sscanf(s + 1, " %64s %23s %511s", h, sz, p) == 3 && strlen(p) == pl && !strcmp(p, path)) return xstrdup(h);
+    }
+    return NULL;
+}
+
+static int unpack_file(const char *file, outfn *out, void *ctx)
+{
+    struct in *r = xmalloc(sizeof *r);
+    int fd = open(file, O_RDONLY), bad = -1;
+    if (fd >= 0) { in_open(r, fd, 0); bad = unpack_any(r, out, ctx); close(fd); }
+    free(r);
+    return bad;
+}
+
+static int write_index(int i, struct buf *b)
+{
+    char *d = tree_dir(i), *ix = fmt("%s/INDEX", d), *tmp = fmt("%s.new", ix);
+    int bad;
+    db_put_file(tmp, b->n ? (char *)b->p : "");
+    bad = rename(tmp, ix) < 0;
+    free(d); free(ix); free(tmp);
+    return bad;
+}
+
+/* "deb URL SUITE COMPONENT...": Release is checked against its signature, the Packages lists against Release */
+static int sync_deb(int i)
+{
+    struct list w = words(repo_urls.v[i]);
+    char *d = tree_dir(i), *relf, *sigf, *url, *rel = NULL;
+    unsigned char *sig = NULL;
+    size_t sn = 0;
+    struct buf b = { 0 };
+    int bad = 1, v, c;
+    if (w.n < 3) { say("a deb repo is: deb URL SUITE COMPONENT..., like deb https://deb.debian.org/debian trixie main"); list_free(&w); free(d); return 1; }
+    mkpath(d, 0755);
+    relf = fmt("%s/Release", d); sigf = fmt("%s/Release.gpg", d);
+    url = fmt("%s/dists/%s/Release", w.v[0], w.v[1]);
+    printf("==> %s\n", url);
+    if (download(url, relf)) { say("could not fetch %s", url); goto out; }
+    free(url); url = fmt("%s/dists/%s/Release.gpg", w.v[0], w.v[1]);
+    if (download(url, sigf) || !(sig = (unsigned char *)slurp(sigf, &sn))) { say("could not fetch %s", url); goto out; }
+    if ((v = pgp_verify_any(relf, sig, sn))) {
+        if (v > 0) say("%s %s is signed by a key mag does not have: its keyring (.gpg) goes in /etc/mag/keys or /usr/share/keyrings", w.v[0], w.v[1]);
+        else say("%s %s: the signature of Release does not match, not using it", w.v[0], w.v[1]);
+        goto out;
+    }
+    rel = slurp(relf, NULL);
+    for (c = 2; c < w.n; c++) {
+        static const char *const ext[] = { ".xz", ".gz", "" };
+        char *path = NULL, *want = NULL, *got, *pf;
+        struct buf t = { 0 };
+        int e;
+        for (e = 0; e < 3 && !want; e++) { free(path); path = fmt("%s/binary-%s/Packages%s", w.v[c], deb_arch(), ext[e]); want = release_sum(rel, path); }
+        if (!want) { say("%s %s has no %s for %s", w.v[0], w.v[1], w.v[c], deb_arch()); free(path); continue; }
+        free(url); url = fmt("%s/dists/%s/%s", w.v[0], w.v[1], path);
+        pf = fmt("%s/Packages-%s", d, w.v[c]);
+        printf("==> %s\n", url);
+        if (download(url, pf)) { say("could not fetch %s", url); free(path); free(want); free(pf); goto out; }
+        got = sha256_file(pf);
+        if (!got || strcmp(got, want)) { say("%s does not match Release", url); free(got); free(path); free(want); free(pf); goto out; }
+        free(got);
+        buf_add(&t, "", 0);
+        if (e - 1 < 2 ? unpack_file(pf, to_buf, &t) : (t.p = (unsigned char *)slurp(pf, &t.n)) == NULL) { say("%s is broken", url); free(t.p); free(path); free(want); free(pf); goto out; }
+        {
+            char *p = (char *)t.p, *next;
+            for (; p && *p; p = next) {
+                next = strstr(p, "\n\n");
+                if (next) { *next = 0; next += 2; }
+                deb_entry(&b, p);
+            }
+        }
+        free(t.p); free(path); free(want); free(pf);
+    }
+    bad = write_index(i, &b);
+out:
+    list_free(&w); free(d); free(relf); free(sigf); free(url); free(rel); free(sig); free(b.p);
+    return bad;
+}
+
+/* ---- .deb: an ar archive holding control.tar and data.tar, gz, xz, zst or plain ---- */
+
+static int ar_member(int fd, const char *prefix, off_t *at, off_t *size)
+{
+    unsigned char h[60];
+    char m[8], sz[11];
+    off_t pos = 8;
+    if (pread(fd, m, 8, 0) != 8 || memcmp(m, "!<arch>\n", 8)) return -1;
+    while (pread(fd, h, 60, pos) == 60) {
+        off_t n;
+        memcpy(sz, h + 48, 10); sz[10] = 0;
+        n = strtoll(sz, NULL, 10);
+        if (!strncmp((char *)h, prefix, strlen(prefix))) { *at = pos + 60; *size = n; return 0; }
+        pos += 60 + n + (n & 1);
+    }
+    return -1;
+}
+
+static int ar_tar(int fd, off_t at, off_t size, outfn *out, void *ctx)
+{
+    unsigned char b[65536];
+    int bad = 0;
+    if (pread(fd, b, 1, at) != 1) return -1;
+    if (b[0] == 0x1f || b[0] == 0x28 || b[0] == 0xfd) {
+        struct in *r = xmalloc(sizeof *r);
+        in_open(r, fd, at);
+        bad = unpack_any(r, out, ctx);
+        free(r);
+        return bad;
+    }
+    while (size > 0) {                            /* a plain data.tar */
+        ssize_t n = pread(fd, b, size < (off_t)sizeof b ? (size_t)size : sizeof b, at);
+        if (n <= 0) return -1;
+        out(ctx, b, n);
+        at += n; size -= n;
+    }
+    return 0;
+}
+
+static int local_repo(int kind)
+{
+    int i;
+    for (i = 0; i < repo_urls.n; i++) if (kinds[i] == kind && !strcmp(repo_urls.v[i], "file")) return i;
+    kinds = xrealloc(kinds, (repo_urls.n + 1) * sizeof *kinds);
+    kinds[repo_urls.n] = kind;
+    push(&repo_urls, xstrdup("file"));
+    return repo_urls.n - 1;
+}
+
+static int is_local(const struct pkg *p) { return !strcmp(repo_urls.v[p->repo], "file"); }
+
+static struct pkg *deb_local(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    off_t at, sz;
+    struct tar t;
+    struct ent *e;
+    struct pkg *p;
+    char *c, *dep, *pre;
+    memset(&t, 0, sizeof t);
+    if (fd < 0 || ar_member(fd, "control.tar", &at, &sz) || ar_tar(fd, at, sz, tar_out, &t) || !(e = tar_find(&t, "control")))
+        die("%s is not a .deb mag can read", path);
+    close(fd);
+    c = (char *)e->data.p;
+    p = xmalloc(sizeof *p);
+    memset(p, 0, sizeof *p);
+    p->name = deb_field(c, "Package"); p->ver = deb_field(c, "Version"); p->desc = deb_field(c, "Description");
+    dep = deb_field(c, "Depends"); pre = deb_field(c, "Pre-Depends");
+    p->deps = deb_deps(pre, dep);
+    free(dep); free(pre);
+    if (!p->name || !p->ver) die("%s has no Package or Version", path);
+    p->file = realpath(path, NULL);
+    p->repo = local_repo(DEB);
+    tar_free(&t);
+    return p;
+}
+
+static int deb_extract(const char *name, const char *file, const char *stage, struct tar *ctl)
+{
+    struct tar t;
+    off_t at, sz;
+    int fd = open(file, O_RDONLY), bad = -1;
+    memset(ctl, 0, sizeof *ctl);
+    memset(&t, 0, sizeof t);
+    if (fd < 0) return -1;
+    rmtree(stage);
+    mkpath(stage, 0755);
+    t.dir = stage;
+    if (ar_member(fd, "data.tar", &at, &sz)) say("%s: no data.tar in it", name);
+    else if (ar_tar(fd, at, sz, tar_out, &t) || t.bad) say("%s: cannot unpack it", name);
+    else bad = 0;
+    tar_free(&t);
+    close(fd);
+    if (!bad) printf("==> %s is Debian's: its maintainer scripts are not run, its dependencies are not installed with it\n", name);
+    return bad;
+}
+
+static int sum_ok(const struct pkg *p, const char *file)
+{
+    char *s;
+    int ok;
+    if (!p->csum) return 1;
+    s = sha256_file(file);
+    ok = s && !strcmp(s, p->csum);
+    if (!ok) say("%s: the package does not match the index", p->name);
+    free(s);
+    return ok;
+}
+
+static int deb_unpack(const struct pkg *p, const char *file, const char *stage, struct tar *ctl)
+{
+    return sum_ok(p, file) ? deb_extract(p->name, file, stage, ctl) : -1;
+}
+
+/* ---- .rpm: a lead, a signature header, the header, then a cpio payload, gz, xz or zst ---- */
+
+struct rpmh { unsigned char *p; uint32_t n, dl; };
+
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+static int rpm_header(int fd, off_t *pos, struct rpmh *h)
+{
+    unsigned char b[16];
+    size_t len;
+    if (pread(fd, b, 16, *pos) != 16 || b[0] != 0x8e || b[1] != 0xad || b[2] != 0xe8) return -1;
+    h->n = be32(b + 8); h->dl = be32(b + 12);
+    if (h->n > 65536 || h->dl > 64u << 20) return -1;
+    len = (size_t)h->n * 16 + h->dl;
+    h->p = xmalloc(len + 1);
+    if (pread(fd, h->p, len, *pos + 16) != (ssize_t)len) { free(h->p); h->p = NULL; return -1; }
+    h->p[len] = 0;
+    *pos += 16 + len;
+    return 0;
+}
+
+static const unsigned char *rpm_tag(const struct rpmh *h, uint32_t tag, uint32_t *type, uint32_t *count)
+{
+    uint32_t i;
+    for (i = 0; i < h->n; i++) {
+        const unsigned char *e = h->p + i * 16;
+        if (be32(e) == tag) {
+            uint32_t off = be32(e + 8);
+            if (off >= h->dl) return NULL;
+            *type = be32(e + 4); *count = be32(e + 12);
+            return h->p + h->n * 16 + off;
+        }
+    }
+    return NULL;
+}
+
+static char *rpm_str(const struct rpmh *h, uint32_t tag)
+{
+    uint32_t type, count;
+    const unsigned char *d = rpm_tag(h, tag, &type, &count);
+    return d && (type == 6 || type == 8 || type == 9) ? xstrdup((const char *)d) : NULL;
+}
+
+/* a string array as words, without rpmlib()'s own and the file paths */
+static char *rpm_strs(const struct rpmh *h, uint32_t tag)
+{
+    uint32_t type, count, i;
+    const char *d = (const char *)rpm_tag(h, tag, &type, &count), *end = (const char *)h->p + h->n * 16 + h->dl;
+    struct buf b = { 0 };
+    if (!d || type != 8) return NULL;
+    buf_add(&b, "", 0);
+    for (i = 0; i < count && d < end; i++, d += strlen(d) + 1)
+        if (strncmp(d, "rpmlib(", 7) && *d != '/' && !strchr(d, ' ')) { if (b.n) buf_add(&b, " ", 1); buf_add(&b, d, strlen(d)); }
+    if (!b.n) { free(b.p); return NULL; }
+    return (char *)b.p;
+}
+
+/* the header, and where the payload starts */
+static int rpm_open(int fd, struct rpmh *h, off_t *payload)
+{
+    unsigned char lead[4];
+    struct rpmh sig = { 0 };
+    off_t pos = 96;
+    if (pread(fd, lead, 4, 0) != 4 || lead[0] != 0xed || lead[1] != 0xab || lead[2] != 0xee || lead[3] != 0xdb) return -1;
+    if (rpm_header(fd, &pos, &sig)) return -1;
+    free(sig.p);
+    pos = (pos + 7) & ~(off_t)7;
+    if (rpm_header(fd, &pos, h)) return -1;
+    *payload = pos;
+    return 0;
+}
+
+static struct pkg *rpm_local(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    struct rpmh h = { 0 };
+    struct pkg *p;
+    off_t pl;
+    uint32_t type, count;
+    const unsigned char *ep;
+    char *v, *r;
+    if (fd < 0 || rpm_open(fd, &h, &pl)) die("%s is not an .rpm mag can read", path);
+    close(fd);
+    p = xmalloc(sizeof *p);
+    memset(p, 0, sizeof *p);
+    p->name = rpm_str(&h, 1000); v = rpm_str(&h, 1001); r = rpm_str(&h, 1002);
+    ep = rpm_tag(&h, 1003, &type, &count);
+    if (!p->name || !v || !r) die("%s has no name or version", path);
+    p->ver = ep && type == 4 && be32(ep) ? fmt("%u:%s-%s", be32(ep), v, r) : fmt("%s-%s", v, r);
+    p->desc = rpm_str(&h, 1004);
+    p->deps = rpm_strs(&h, 1049);
+    p->file = realpath(path, NULL);
+    p->repo = local_repo(RPM);
+    free(v); free(r); free(h.p);
+    return p;
+}
+
+/* cpio's newc format, streamed into a directory */
+struct cpio {
+    unsigned char h[110];
+    size_t hn, nleft, npad;
+    struct buf name, link;
+    uint64_t left, pad;
+    int st, fd, what, bad, end;
+    unsigned mode;
+    uint32_t ino, nlink;
+    char *path;
+    const char *dir;
+    struct list waiting;        /* "ino path": hard links whose data comes with a later name */
+};
+
+static uint32_t hex8(const unsigned char *p) { char b[9]; memcpy(b, p, 8); b[8] = 0; return strtoul(b, NULL, 16); }
+
+static void cpio_begin(struct cpio *c)
+{
+    char *rel, *full;
+    unsigned type = c->mode & 0170000;
+    c->what = 0;
+    if (!strcmp((char *)c->name.p, "TRAILER!!!")) { c->end = 1; return; }
+    if (!(rel = clean((char *)c->name.p))) return;
+    full = fmt("%s/%s", c->dir, rel);
+    mkparent(full);
+    if (type == 0040000) { mkpath(full, 0755); chmod(full, c->mode & 07777); }
+    else if (type == 0120000) { c->what = 2; c->link.n = 0; buf_add(&c->link, "", 0); free(c->path); c->path = xstrdup(full); }
+    else if (type == 0100000) {
+        if (c->nlink > 1 && !c->left) push(&c->waiting, fmt("%u %s", c->ino, full));
+        else {
+            unlink(full);
+            if ((c->fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0600)) < 0) c->bad = 1;
+            else { c->what = 1; free(c->path); c->path = xstrdup(full); }
+        }
+    }
+    free(full); free(rel);
+}
+
+static void cpio_done(struct cpio *c)
+{
+    if (c->what == 1) {
+        int i;
+        fchmod(c->fd, c->mode & 07777);
+        if (close(c->fd) < 0) c->bad = 1;
+        for (i = 0; c->nlink > 1 && i < c->waiting.n; i++) {
+            char *sp = strchr(c->waiting.v[i], ' ');
+            if (sp && (uint32_t)strtoul(c->waiting.v[i], NULL, 10) == c->ino) {
+                unlink(sp + 1);
+                if (link(c->path, sp + 1) < 0) c->bad = 1;
+                *c->waiting.v[i] = 'x';
+            }
+        }
+    } else if (c->what == 2) {
+        unlink(c->path);
+        if (symlink((char *)c->link.p, c->path) < 0) c->bad = 1;
+    }
+    c->what = 0;
+}
+
+static void cpio_out(void *ctx, const unsigned char *d, size_t n)
+{
+    struct cpio *c = ctx;
+    while (n && !c->end && !c->bad) {
+        size_t k;
+        if (c->st == 0) {
+            k = 110 - c->hn < n ? 110 - c->hn : n;
+            memcpy(c->h + c->hn, d, k); c->hn += k; d += k; n -= k;
+            if (c->hn < 110) continue;
+            c->hn = 0;
+            if (memcmp(c->h, "070701", 6) && memcmp(c->h, "070702", 6)) { say("the payload is not cpio's newc format"); c->bad = 1; return; }
+            c->ino = hex8(c->h + 6); c->mode = hex8(c->h + 14); c->nlink = hex8(c->h + 38);
+            c->left = hex8(c->h + 54); c->nleft = hex8(c->h + 94);
+            c->npad = (4 - (110 + c->nleft) % 4) % 4;
+            c->pad = (4 - c->left % 4) % 4;
+            c->name.n = 0; buf_add(&c->name, "", 0);
+            c->st = 1;
+        } else if (c->st == 1) {
+            if (c->nleft) { k = c->nleft < n ? c->nleft : n; buf_add(&c->name, d, k); c->nleft -= k; d += k; n -= k; continue; }
+            if (c->npad) { k = c->npad < n ? c->npad : n; c->npad -= k; d += k; n -= k; continue; }
+            cpio_begin(c);
+            if (c->left) c->st = 2; else { cpio_done(c); c->st = 3; }
+        } else if (c->st == 2) {
+            k = c->left < n ? c->left : n;
+            if (c->what == 1 && write(c->fd, d, k) != (ssize_t)k) c->bad = 1;
+            else if (c->what == 2) buf_add(&c->link, d, k);
+            c->left -= k; d += k; n -= k;
+            if (!c->left) { cpio_done(c); c->st = 3; }
+        } else {
+            if (c->pad) { k = c->pad < n ? c->pad : n; c->pad -= k; d += k; n -= k; continue; }
+            c->st = 0;
+        }
+    }
+}
+
+static int rpm_extract(const char *name, const char *file, const char *stage, struct tar *ctl)
+{
+    struct rpmh h = { 0 };
+    struct cpio c;
+    struct in *r;
+    off_t pl;
+    int fd = open(file, O_RDONLY), bad = -1, i;
+    memset(ctl, 0, sizeof *ctl);
+    memset(&c, 0, sizeof c);
+    if (fd < 0) return -1;
+    if (rpm_open(fd, &h, &pl)) { say("%s: not an rpm mag can read", name); close(fd); return -1; }
+    rmtree(stage);
+    mkpath(stage, 0755);
+    c.dir = stage;
+    r = xmalloc(sizeof *r);
+    in_open(r, fd, pl);
+    if (unpack_any(r, cpio_out, &c) || c.bad) say("%s: cannot unpack it", name);
+    else bad = 0;
+    for (i = 0; i < c.waiting.n; i++) {          /* links whose data never came: empty files */
+        char *sp = strchr(c.waiting.v[i], ' ');
+        int f;
+        if (*c.waiting.v[i] != 'x' && sp && (f = open(sp + 1, O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0) close(f);
+    }
+    list_free(&c.waiting); free(c.name.p); free(c.link.p); free(c.path); free(r); free(h.p);
+    close(fd);
+    if (!bad) printf("==> %s is an rpm: its scriptlets are not run, its dependencies are not installed with it\n", name);
+    return bad;
+}
+
+static int rpm_unpack(const struct pkg *p, const char *file, const char *stage, struct tar *ctl)
+{
+    return sum_ok(p, file) ? rpm_extract(p->name, file, stage, ctl) : -1;
+}
+
+/* ---- repomd: Fedora, RHEL, openSUSE ---- */
+
+static char *xml_unesc(const char *s, size_t n)
+{
+    struct buf b = { 0 };
+    size_t i;
+    buf_add(&b, "", 0);
+    for (i = 0; i < n; i++) {
+        static const char *const ent[][2] = { { "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&apos;", "'" } };
+        int k, done = 0;
+        if (s[i] == '&')
+            for (k = 0; k < 5 && !done; k++) {
+                size_t l = strlen(ent[k][0]);
+                if (i + l <= n && !strncmp(s + i, ent[k][0], l)) { buf_add(&b, ent[k][1], 1); i += l - 1; done = 1; }
+            }
+        if (!done) { char c = s[i] == '\n' || s[i] == '\t' ? ' ' : s[i]; buf_add(&b, &c, 1); }
+    }
+    return (char *)b.p;
+}
+
+/* the text of the first tag in s, or an attribute of it */
+static char *xml_text(const char *s, const char *tag)
+{
+    const char *a = strstr(s, tag), *e;
+    if (!a || !(a = strchr(a, '>')) || a[-1] == '/') return NULL;
+    a++;
+    if (!(e = strchr(a, '<'))) return NULL;
+    return xml_unesc(a, e - a);
+}
+
+static char *xml_attr(const char *s, const char *tag, const char *attr)
+{
+    const char *a = strstr(s, tag), *end, *v;
+    char *key;
+    if (!a || !(end = strchr(a, '>'))) return NULL;
+    key = fmt(" %s=\"", attr);
+    v = strstr(a, key);
+    if (v && v < end) { v += strlen(key); free(key); return xml_unesc(v, strcspn(v, "\"")); }
+    free(key);
+    return NULL;
+}
+
+/* the names in <rpm:requires> and the like */
+static char *xml_names(const char *s, const char *open, const char *close)
+{
+    const char *a = strstr(s, open), *e = a ? strstr(a, close) : NULL;
+    struct buf b = { 0 };
+    if (!a || !e) return NULL;
+    buf_add(&b, "", 0);
+    for (a = strstr(a, "<rpm:entry name=\""); a && a < e; a = strstr(a, "<rpm:entry name=\"")) {
+        size_t l;
+        a += 17;
+        l = strcspn(a, "\"");
+        if (strncmp(a, "rpmlib(", 7) && *a != '/' && !memchr(a, ' ', l)) { if (b.n) buf_add(&b, " ", 1); buf_add(&b, a, l); }
+    }
+    if (!b.n) { free(b.p); return NULL; }
+    return (char *)b.p;
+}
+
+static int sync_rpm(int i)
+{
+    const char *base = repo_urls.v[i];
+    char *d = tree_dir(i), *mdf = fmt("%s/repomd.xml", d), *url = fmt("%s/repodata/repomd.xml", base), *md = NULL, *href = NULL, *want = NULL, *pf = NULL, *got;
+    struct buf x = { 0 }, b = { 0 };
+    int bad = 1;
+    mkpath(d, 0755);
+    printf("==> %s\n", url);
+    if (download(url, mdf) || !(md = slurp(mdf, NULL))) { say("could not fetch %s", url); goto out; }
+    {
+        char *s = strstr(md, "<data type=\"primary\">"), *e = s ? strstr(s, "</data>") : NULL;
+        if (!s || !e) { say("%s has no primary list", url); goto out; }
+        *e = 0;
+        href = xml_attr(s, "<location", "href");
+        want = xml_text(s, "<checksum");
+        if (!href || !want) { say("%s has no primary list", url); goto out; }
+        if (!strstr(s, "<checksum type=\"sha256\"")) { free(want); want = NULL; }
+    }
+    free(url); url = fmt("%s/%s", base, href);
+    pf = fmt("%s/primary", d);
+    printf("==> %s\n", url);
+    if (download(url, pf)) { say("could not fetch %s", url); goto out; }
+    if (want && (!(got = sha256_file(pf)) || strcmp(got, want))) { say("%s does not match repomd.xml", url); goto out; }
+    buf_add(&x, "", 0);
+    if (unpack_file(pf, to_buf, &x)) { say("%s is broken", url); goto out; }
+    {
+        char *s = strstr((char *)x.p, "<package type=\"rpm\">"), *next;
+        for (; s; s = next) {
+            char save = 0, *name, *ar, *ep, *ve, *re, *sum, *desc, *sz, *isz, *loc, *req, *prov, *ver;
+            if ((next = strstr(s + 1, "<package type=\"rpm\">"))) { save = *next; *next = 0; }
+            name = xml_text(s, "<name>"); ar = xml_text(s, "<arch>");
+            if (name && ar && (!strcmp(ar, rpm_arch()) || !strcmp(ar, "noarch"))) {
+                ep = xml_attr(s, "<version", "epoch"); ve = xml_attr(s, "<version", "ver"); re = xml_attr(s, "<version", "rel");
+                sum = xml_text(s, "<checksum"); desc = xml_text(s, "<summary>");
+                sz = xml_attr(s, "<size", "package"); isz = xml_attr(s, "<size", "installed"); loc = xml_attr(s, "<location", "href");
+                req = xml_names(s, "<rpm:requires>", "</rpm:requires>"); prov = xml_names(s, "<rpm:provides>", "</rpm:provides>");
+                ver = ve && re ? (ep && strcmp(ep, "0") ? fmt("%s:%s-%s", ep, ve, re) : fmt("%s-%s", ve, re)) : NULL;
+                if (ver && loc) {
+                    field(&b, 'P', name); field(&b, 'V', ver); field(&b, 'T', desc); field(&b, 'F', loc); field(&b, 'C', strstr(s, "<checksum type=\"sha256\"") ? sum : NULL);
+                    field(&b, 'S', sz); field(&b, 'I', isz); field(&b, 'D', req); field(&b, 'p', prov);
+                    buf_add(&b, "\n", 1);
+                }
+                free(ep); free(ve); free(re); free(sum); free(desc); free(sz); free(isz); free(loc); free(req); free(prov); free(ver);
+            }
+            free(name); free(ar);
+            if (next) *next = save;
+        }
+    }
+    bad = write_index(i, &b);
+out:
+    free(d); free(mdf); free(url); free(md); free(href); free(want); free(pf); free(x.p); free(b.p);
+    return bad;
+}
+
+/* ---- Gentoo: the snapshot's metadata/md5-cache is the index, no bash runs for it ---- */
+
+/* pf, like gtk+-3.24.41-r1, as the name and the version: the version starts at the last - before a digit */
+static void gentoo_pf(const char *pf, char **pn, char **ver)
+{
+    const char *s, *cut = NULL;
+    for (s = pf; *s; s++) if (*s == '-' && isdigit((unsigned char)s[1])) cut = s;
+    if (!cut) { *pn = xstrdup(pf); *ver = xstrdup("0"); return; }
+    *pn = xstrndup(pf, cut - pf);
+    *ver = xstrdup(cut + 1);
+}
+
+/* the names in an RDEPEND: no operators, versions, slots, USE flags or blockers */
+static char *gentoo_deps(const char *s)
+{
+    struct buf b = { 0 };
+    struct list w;
+    int i;
+    if (!s) return NULL;
+    w = words(s);
+    buf_add(&b, "", 0);
+    for (i = 0; i < w.n; i++) {
+        char *t = w.v[i], *name, *pn, *ver, *sl;
+        size_t l = strlen(t);
+        int op = 0;
+        if (!strcmp(t, "||") || !strcmp(t, "(") || !strcmp(t, ")") || t[l - 1] == '?' || *t == '!') continue;
+        while (*t == '<' || *t == '>' || *t == '=' || *t == '~') { t++; op = 1; }
+        if ((sl = strchr(t, '['))) *sl = 0;
+        if ((sl = strchr(t, ':'))) *sl = 0;
+        if ((sl = strchr(t, '*'))) *sl = 0;
+        if (!(name = strchr(t, '/'))) continue;
+        name++;
+        if (op) { gentoo_pf(name, &pn, &ver); free(ver); } else pn = xstrdup(name);
+        if (*pn) {
+            /* RDEPEND and DEPEND say a lot of the same */
+            char *pad = fmt(" %s ", pn), *have = fmt(" %s ", (char *)b.p);
+            if (!strstr(have, pad)) { if (b.n) buf_add(&b, " ", 1); buf_add(&b, pn, strlen(pn)); }
+            free(pad); free(have);
+        }
+        free(pn);
+    }
+    list_free(&w);
+    if (!b.n) { free(b.p); return NULL; }
+    return (char *)b.p;
+}
+
+static int sync_gentoo(int i)
+{
+    const char *url = repo_urls.v[i];
+    char *d = tree_dir(i), *f = fmt("%s/snapshot", d), *su = fmt("%s.gpgsig", url), *sf = fmt("%s/snapshot.gpgsig", d), *sig;
+    struct tar t;
+    struct buf b = { 0 };
+    size_t sn;
+    int bad = 1, j;
+    memset(&t, 0, sizeof t);
+    mkpath(d, 0755);
+    printf("==> %s\n", url);
+    if (download(url, f)) { say("could not fetch %s", url); goto out; }
+    if (!download(su, sf) && (sig = slurp(sf, &sn))) {
+        int v = pgp_verify_any(f, (unsigned char *)sig, sn);
+        free(sig);
+        if (v < 0) { say("%s: the signature does not match, not using it", url); goto out; }
+        if (v > 0) say("%s: not checked, Gentoo's key (gentoo-release.gpg) is not in /etc/mag/keys", url);
+    }
+    t.keep = "/metadata/md5-cache/";
+    if (unpack_file(f, tar_out, &t) || t.bad) { say("%s is broken", url); goto out; }
+    for (j = 0; j < t.nents; j++) {
+        char *n = strstr(t.ents[j].name, "/metadata/md5-cache/"), *cat, *pf, *pn, *ver, *c = (char *)t.ents[j].data.p, *desc, *rd, *dd, *src, *all, *deps, *rec;
+        if (!n || !c) continue;
+        cat = n + 20;
+        if (!(pf = strchr(cat, '/')) || !strncmp(pf + 1, "Manifest", 8)) continue;
+        *pf++ = 0;
+        gentoo_pf(pf, &pn, &ver);
+        {
+            static const char *const keys[] = { "DESCRIPTION=", "RDEPEND=", "DEPEND=", "SRC_URI=" };
+            char *v[4] = { 0 }, *line, *next;
+            int k;
+            for (line = c; line && *line; line = next) {
+                next = strchr(line, '\n');
+                for (k = 0; k < 4; k++) if (!strncmp(line, keys[k], strlen(keys[k])) && !v[k]) v[k] = xstrndup(line + strlen(keys[k]), next ? (size_t)(next - line) - strlen(keys[k]) : strlen(line + strlen(keys[k])));
+                if (next) next++;
+            }
+            desc = v[0]; rd = v[1]; dd = v[2]; src = v[3];
+        }
+        all = fmt("%s %s", rd ? rd : "", dd ? dd : "");
+        deps = gentoo_deps(all);
+        rec = fmt("%s/%s/%s", cat, pn, pf);
+        field(&b, 'P', pn); field(&b, 'V', ver); field(&b, 'T', desc); field(&b, 'D', deps); field(&b, 'R', rec); field(&b, 'U', src);
+        buf_add(&b, "\n", 1);
+        free(pn); free(ver); free(desc); free(rd); free(dd); free(src); free(all); free(deps); free(rec);
+    }
+    bad = write_index(i, &b);
+out:
+    tar_free(&t);
+    free(d); free(f); free(su); free(sf); free(b.p);
+    return bad;
+}
+
+/* ---- pkgsrc's pkg_summary, KEY=VALUE blocks ---- */
+
+static void name_ver(const char *s, int first_digit, char **name, char **ver)
+{
+    const char *cut = NULL, *p;
+    for (p = s; *p; p++) if (*p == '-' && (!first_digit || isdigit((unsigned char)p[1]))) { cut = p; if (first_digit) break; }
+    if (!cut) { *name = xstrdup(s); *ver = xstrdup("0"); return; }
+    *name = xstrndup(s, cut - s);
+    *ver = xstrdup(cut + 1);
+}
+
+static int sync_pkgsrc(int i)
+{
+    const char *base = repo_urls.v[i];
+    char *d = tree_dir(i), *f = fmt("%s/pkg_summary.gz", d), *url = fmt("%s/pkg_summary.gz", base), *p, *next;
+    struct buf t = { 0 }, b = { 0 };
+    int bad = 1;
+    mkpath(d, 0755);
+    printf("==> %s\n", url);
+    buf_add(&t, "", 0);
+    if (download(url, f) || unpack_file(f, to_buf, &t)) { say("could not fetch %s", url); goto out; }
+    for (p = (char *)t.p; p && *p; p = next) {
+        char *line, *ln, *name = NULL, *ver = NULL, *comment = NULL, *file = NULL, *size = NULL, *isz = NULL, *path = NULL;
+        struct buf deps = { 0 };
+        if ((next = strstr(p, "\n\n"))) { *next = 0; next += 2; }
+        for (line = p; line && *line; line = ln) {
+            char *eq;
+            if ((ln = strchr(line, '\n'))) *ln++ = 0;
+            if (!(eq = strchr(line, '='))) continue;
+            *eq++ = 0;
+            if (!strcmp(line, "PKGNAME") && !name) name_ver(eq, 0, &name, &ver);
+            else if (!strcmp(line, "COMMENT") && !comment) comment = eq;
+            else if (!strcmp(line, "FILE_NAME")) file = eq;
+            else if (!strcmp(line, "FILE_SIZE")) size = eq;
+            else if (!strcmp(line, "SIZE_PKG")) isz = eq;
+            else if (!strcmp(line, "PKGPATH")) path = eq;
+            else if (!strcmp(line, "DEPENDS")) {
+                size_t l = strcspn(eq, "<>=[{*:");
+                while (l && (eq[l - 1] == '-')) l--;
+                if (l) { if (deps.n) buf_add(&deps, " ", 1); buf_add(&deps, eq, l); }
+            }
+        }
+        if (name && ver) {
+            char *fn = file ? xstrdup(file) : fmt("%s-%s.tgz", name, ver);
+            field(&b, 'P', name); field(&b, 'V', ver); field(&b, 'T', comment); field(&b, 'F', fn); field(&b, 'S', size); field(&b, 'I', isz);
+            field(&b, 'R', path); if (deps.n) field(&b, 'D', (char *)deps.p);
+            buf_add(&b, "\n", 1);
+            free(fn);
+        }
+        free(name); free(ver); free(deps.p);
+    }
+    bad = write_index(i, &b);
+out:
+    free(d); free(f); free(url); free(t.p); free(b.p);
+    return bad;
+}
+
+/* ---- FreeBSD and DragonFly: packagesite, a line of JSON a package ---- */
+
+static const char *js_skip(const char *s)
+{
+    int depth = 0;
+    if (*s == '"') { for (s++; *s && *s != '"'; s++) if (*s == '\\' && s[1]) s++; return *s ? s + 1 : s; }
+    if (*s == '{' || *s == '[') {
+        for (; *s; s++) {
+            if (*s == '"') { s = js_skip(s) - 1; continue; }
+            if (*s == '{' || *s == '[') depth++;
+            else if ((*s == '}' || *s == ']') && !--depth) return s + 1;
+        }
+        return s;
+    }
+    while (*s && *s != ',' && *s != '}' && *s != ']' && *s != '\n') s++;
+    return s;
+}
+
+static void bsd_entry(struct buf *b, const char *line)
+{
+    static const char *const keys[] = { "name", "version", "comment", "repopath", "sum", "pkgsize", "flatsize", "origin" };
+    static const char lt[] = "PVTFCSIR";
+    char *v[8] = { 0 };
+    struct buf key = { 0 }, val = { 0 }, deps = { 0 };
+    const char *s = js_ws(line);
+    int k;
+    if (*s != '{') return;
+    for (s++;;) {
+        s = js_ws(s);
+        if (*s != '"') break;
+        s = js_str(s, &key);
+        s = js_ws(s);
+        if (*s != ':') break;
+        s = js_ws(s + 1);
+        for (k = 0; k < 8 && strcmp((char *)key.p, keys[k]); k++) {}
+        if (k < 8 && *s == '"') { s = js_str(s, &val); free(v[k]); v[k] = xstrdup((char *)val.p); }
+        else if (k < 8 && isdigit((unsigned char)*s)) { const char *e = js_skip(s); free(v[k]); v[k] = xstrndup(s, e - s); s = e; }
+        else if (!strcmp((char *)key.p, "deps") && *s == '{') {
+            const char *q = js_ws(s + 1);
+            while (*q == '"') {
+                q = js_str(q, &val);
+                if (deps.n) buf_add(&deps, " ", 1);
+                buf_add(&deps, val.p, val.n);
+                q = js_ws(q);
+                if (*q == ':') q = js_ws(js_skip(js_ws(q + 1)));
+            }
+            s = js_skip(s);
+        } else s = js_skip(s);
+    }
+    if (v[0] && v[1]) {
+        for (k = 0; k < 8; k++) field(b, lt[k], v[k]);
+        if (deps.n) field(b, 'D', (char *)deps.p);
+        buf_add(b, "\n", 1);
+    }
+    for (k = 0; k < 8; k++) free(v[k]);
+    free(key.p); free(val.p); free(deps.p);
+}
+
+static int sync_freebsd(int i)
+{
+    const char *base = repo_urls.v[i];
+    static const char *const names[] = { "packagesite.pkg", "packagesite.tzst", "packagesite.txz" };
+    char *d = tree_dir(i), *f = fmt("%s/packagesite", d), *url = NULL;
+    struct tar t;
+    struct ent *e;
+    struct buf b = { 0 };
+    int bad = 1, n;
+    memset(&t, 0, sizeof t);
+    mkpath(d, 0755);
+    for (n = 0; n < 3; n++) {
+        free(url); url = fmt("%s/%s", base, names[n]);
+        printf("==> %s\n", url);
+        if (!download(url, f)) break;
+    }
+    if (n == 3) { say("could not fetch the packagesite of %s", base); goto out; }
+    t.keep = "packagesite.yaml";
+    if (unpack_file(f, tar_out, &t) || !(e = tar_find(&t, "packagesite.yaml"))) { say("%s is broken", url); goto out; }
+    {
+        char *p = (char *)e->data.p, *next;
+        for (; p && *p; p = next) {
+            if ((next = strchr(p, '\n'))) *next++ = 0;
+            bsd_entry(&b, p);
+        }
+    }
+    bad = write_index(i, &b);
+out:
+    tar_free(&t);
+    free(d); free(f); free(url); free(b.p);
+    return bad;
+}
+
+/* ---- OpenBSD: index.txt, the package directory as ls -l lists it ---- */
+
+static int sync_openbsd(int i)
+{
+    const char *base = repo_urls.v[i];
+    char *d = tree_dir(i), *f = fmt("%s/index.txt", d), *url = fmt("%s/index.txt", base), *t = NULL, *line, *next;
+    struct buf b = { 0 };
+    int bad = 1;
+    mkpath(d, 0755);
+    printf("==> %s\n", url);
+    if (download(url, f) || !(t = slurp(f, NULL))) { say("could not fetch %s", url); goto out; }
+    for (line = t; line && *line; line = next) {
+        struct list w;
+        if ((next = strchr(line, '\n'))) *next++ = 0;
+        w = words(line);
+        if (w.n >= 9) {
+            char *file = w.v[w.n - 1], *stem, *name, *ver;
+            size_t l = strlen(file);
+            if (l > 4 && !strcmp(file + l - 4, ".tgz")) {
+                stem = xstrndup(file, l - 4);
+                name_ver(stem, 1, &name, &ver);
+                field(&b, 'P', name); field(&b, 'V', ver); field(&b, 'F', file); field(&b, 'S', w.v[4]);
+                buf_add(&b, "\n", 1);
+                free(stem); free(name); free(ver);
+            }
+        }
+        list_free(&w);
+    }
+    bad = write_index(i, &b);
+out:
+    free(d); free(f); free(url); free(t); free(b.p);
+    return bad;
+}
+
+/* ---- recipes and their sources: the ebuild or the port's Makefile, distfiles checked against its sums ---- */
+
+static const char *recipe_base(int k)
+{
+    switch (k) {
+    case GENTOO: return "https://raw.githubusercontent.com/gentoo-mirror/gentoo/stable";
+    case PKGSRC: return "https://raw.githubusercontent.com/NetBSD/pkgsrc/trunk";
+    case FREEBSD: return "https://raw.githubusercontent.com/freebsd/freebsd-ports/main";
+    case DFLY: return "https://raw.githubusercontent.com/DragonFlyBSD/DPorts/master";
+    }
+    return NULL;
+}
+
+static char *recipe_url(const struct pkg *p)
+{
+    int k = kinds[p->repo];
+    if (!p->recipe || !recipe_base(k)) return NULL;
+    return k == GENTOO ? fmt("%s/%s.ebuild", recipe_base(k), p->recipe) : fmt("%s/%s", recipe_base(k), p->recipe);
+}
+
+/* SHA512 or SHA256 of a file, hex */
+static char *file_sum(const char *file, int sha512_)
+{
+    size_t n;
+    char *t;
+    unsigned char d[64];
+    if (!sha512_) return sha256_file(file);
+    if (!(t = slurp(file, &n))) return NULL;
+    sha512((unsigned char *)t, n, d);
+    free(t);
+    return hex(d, 64);
+}
+
+static int get_dist(const char *url, const char *dir, const char *name, const char *want, int sha512_)
+{
+    char *f = fmt("%s/%s", dir, name), *got;
+    int bad = 0;
+    mkparent(f);
+    if (!exists(f)) { printf("==> %s\n", url); if (download(url, f)) { say("could not fetch %s", url); free(f); return 1; } }
+    got = want ? file_sum(f, sha512_) : NULL;
+    if (want && (!got || strcasecmp(got, want))) { say("%s does not match its sum, removed", name); unlink(f); bad = 1; }
+    free(got); free(f);
+    return bad;
+}
+
+static int fetch_recipe(const struct pkg *p)
+{
+    int k = kinds[p->repo], bad = 0, n;
+    char *dir, *dist, *t = NULL, *line, *next;
+    const char *const *files;
+    static const char *const bsd[] = { "Makefile", "distinfo", "pkg-descr", NULL }, *const nb[] = { "Makefile", "distinfo", "DESCR", NULL };
+    if (!p->recipe || !recipe_base(k)) { say("%s has no recipe mag knows where to find", p->name); return 1; }
+    dir = fmt("%s/var/cache/mag/recipes/%s/%s", root, kind_name[k], p->recipe);
+    dist = fmt("%s/var/cache/mag/distfiles", root);
+    if (k == GENTOO) { char *s = strrchr(dir, '/'); *s = 0; }
+    mkpath(dir, 0755);
+    mkpath(dist, 0755);
+    if (k == GENTOO) {
+        char *rd = xstrdup(p->recipe), *pf = strrchr(rd, '/'), *u, *f;
+        *pf++ = 0;
+        u = fmt("%s/%s/%s.ebuild", recipe_base(k), rd, pf); f = fmt("%s/%s.ebuild", dir, pf);
+        printf("==> %s\n", u);
+        if (download(u, f)) { say("could not fetch %s", u); bad = 1; }
+        free(u); free(f);
+        u = fmt("%s/%s/Manifest", recipe_base(k), rd); f = fmt("%s/Manifest", dir);
+        printf("==> %s\n", u);
+        if (download(u, f)) { say("could not fetch %s", u); bad = 1; }
+        free(u); free(f); free(rd);
+    } else {
+        files = k == PKGSRC ? nb : bsd;
+        for (n = 0; files[n]; n++) {
+            char *u = fmt("%s/%s/%s", recipe_base(k), p->recipe, files[n]), *f = fmt("%s/%s", dir, files[n]);
+            printf("==> %s\n", u);
+            if (download(u, f) && n < 2) { say("could not fetch %s", u); bad = 1; }
+            free(u); free(f);
+        }
+    }
+    if (bad) goto out;
+    /* the distfiles */
+    if (k == GENTOO) {
+        char *mf = fmt("%s/Manifest", dir);
+        struct list w = words(p->urls ? p->urls : "");
+        int depth = 0, cond = 0, j;
+        t = slurp(mf, NULL);
+        free(mf);
+        for (j = 0; j < w.n; j++) {               /* the sources with no USE flag in front: url, or url -> name */
+            char *u = w.v[j], *name, *want = NULL, *at;
+            size_t l = strlen(u);
+            if (u[l - 1] == '?') { cond = depth + 1; continue; }
+            if (!strcmp(u, "(")) { depth++; continue; }
+            if (!strcmp(u, ")")) { if (cond == depth) cond = 0; depth--; continue; }
+            if (cond || !strstr(u, "://")) continue;
+            name = j + 2 < w.n && !strcmp(w.v[j + 1], "->") ? w.v[j + 2] : strrchr(u, '/') + 1;
+            if (!strncmp(u, "mirror://", 9)) { say("%s: %s is on a Gentoo mirror list mag does not read, skipped", p->name, name); continue; }
+            {
+                char *key = fmt("DIST %s ", name);
+                if (t && (at = strstr(t, key))) {
+                    char *s = strstr(at, " SHA512 "), *nl = strchr(at, '\n');
+                    if (s && (!nl || s < nl)) want = xstrndup(s + 8, 128);
+                }
+                free(key);
+            }
+            bad |= get_dist(u, dist, name, want, 1);
+            free(want);
+            if (j + 2 < w.n && !strcmp(w.v[j + 1], "->")) j += 2;
+        }
+        list_free(&w);
+    } else {
+        char *df = fmt("%s/distinfo", dir);
+        int s512 = k == PKGSRC;
+        const char *mirror = k == PKGSRC ? "https://cdn.netbsd.org/pub/pkgsrc/distfiles" : "http://distcache.freebsd.org/ports-distfiles";
+        const char *tag = s512 ? "SHA512 (" : "SHA256 (";
+        t = slurp(df, NULL);
+        free(df);
+        for (line = t; line && *line; line = next) {
+            char *close, *name, *u;
+            if ((next = strchr(line, '\n'))) *next++ = 0;
+            if (strncmp(line, tag, 8) || !(close = strstr(line, ") = "))) continue;
+            name = xstrndup(line + 8, close - line - 8);
+            if (k == PKGSRC && (!strncmp(name, "patch-", 6) || strstr(name, "/patch-"))) { free(name); continue; }
+            u = fmt("%s/%s", mirror, name);
+            bad |= get_dist(u, dist, name, close + 4, s512);
+            free(name); free(u);
+        }
+    }
+    free(t);
+    if (!bad) printf("==> %s's recipe is in %s, its sources in %s\n", p->name, dir, dist);
+out:
+    free(dir); free(dist);
+    return bad;
+}
+
 /* ---- installing a package ---- */
 
 static char *pkg_file(const struct pkg *p)
 {
+    const char *b;
+    if (OTHER(kinds[p->repo]) && is_local(p)) return xstrdup(p->file);
     if (kinds[p->repo] == PACMAN) return fmt("%s/var/cache/mag/pkg/%s", root, p->file);
+    if (OTHER(kinds[p->repo]) && p->file) { b = strrchr(p->file, '/'); return fmt("%s/var/cache/mag/pkg/%s", root, b ? b + 1 : p->file); }
     return fmt("%s/var/cache/mag/pkg/%s-%s.apk", root, p->name, p->ver);
+}
+
+static char *pkg_url(const struct pkg *p)
+{
+    int k = kinds[p->repo];
+    char *b, *u;
+    if (k == DEB) { struct list w = words(repo_urls.v[p->repo]); u = fmt("%s/%s", w.v[0], p->file); list_free(&w); return u; }
+    if (OTHER(k)) return fmt("%s/%s", repo_urls.v[p->repo], p->file);
+    b = pac_base(p->repo);
+    u = k == PACMAN ? fmt("%s/%s", b, p->file) : fmt("%s/%s-%s.apk", b, p->name, p->ver);
+    free(b);
+    return u;
 }
 
 /* the control part is checked against the index, the files against the control part, then they go into stage */
@@ -4261,10 +5608,10 @@ static struct list changed_dirs;
 
 static void fetch_pkg(const struct pkg *p, const char *file)
 {
-    char *base = pac_base(p->repo), *url = kinds[p->repo] == PACMAN ? fmt("%s/%s", base, p->file) : fmt("%s/%s-%s.apk", base, p->name, p->ver);
+    char *url = pkg_url(p);
     printf("==> fetching %s\n", url);
     if (download(url, file)) die("could not fetch %s", url);
-    free(base); free(url);
+    free(url);
 }
 
 /* is the file at full still what the package put there, by the sums mag kept of its /etc files */
@@ -4342,7 +5689,8 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     struct list files = { 0 }, dirs = { 0 }, old, gone = { 0 }, deps = { 0 }, w, v = { 0 }, pr = { 0 }, sums, newsums = { 0 }, takes = { 0 };
     struct tar ctl;
     int i, bad = 0, port = BUILT(kinds[p->repo]);
-    int (*un)(const struct pkg *, const char *, const char *, struct tar *) = kinds[p->repo] == PACMAN ? pac_unpack : unpack;
+    int (*un)(const struct pkg *, const char *, const char *, struct tar *) = kinds[p->repo] == PACMAN ? pac_unpack : kinds[p->repo] == DEB ? deb_unpack
+        : kinds[p->repo] == RPM ? rpm_unpack : unpack;
     list_free(&named);
     if (port) {
         memset(&ctl, 0, sizeof ctl);
@@ -4351,6 +5699,7 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     } else {
         if (!exists(file)) fetch_pkg(p, file);
         if (un(p, file, stage, &ctl)) {
+            if (OTHER(kinds[p->repo]) && is_local(p)) die("not installing %s", p->name);
             /* a download that came down wrong (a flaky link, a proxy) gets one clean retry before we give up;
              * the detached pacman .sig is cached next to it, so drop that too or the stale one is reused */
             char *sf = fmt("%s.sig", file);
@@ -4476,6 +5825,8 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     db_write(p->name, "etcsums", &newsums);
     if ((trig = pkginfo(&ctl, "triggers"))) db_put(p->name, "triggers", trig, strlen(trig), 0644);
     if (explicit) db_put(p->name, "explicit", "", 0, 0644);
+    if (OTHER(kinds[p->repo])) db_put(p->name, "foreign", kind_name[kinds[p->repo]], strlen(kind_name[kinds[p->repo]]), 0644);
+    else { char *d = dbdir(p->name), *f = fmt("%s/foreign", d); unlink(f); free(d); free(f); }
     if (port) db_put(p->name, "port", repo_urls.v[p->repo], strlen(repo_urls.v[p->repo]), 0644);
     else { char *d = dbdir(p->name), *f = fmt("%s/port", d); unlink(f); free(d); free(f); }
     free(trig);
@@ -4537,6 +5888,7 @@ static void plan(struct pkg *p, struct list *order, struct list *stack)
     int i, j, k = kinds[p->repo], port = BUILT(k), tree = k == VOID || k == EXHERBO;
     char *all;
     if (has(order, p->name) || has(stack, p->name)) return;
+    if (OTHER(k)) { push(order, p->name); return; }   /* another system's names: its dependencies are not ours to install */
     push(stack, p->name);
     if (port && k != AUR) { plan_tool("build-base", order, stack); plan_tool("pkgconf", order, stack); plan_tool("bash", order, stack); }
     if (tree) { plan_tool("tar", order, stack); plan_tool("xz", order, stack); }
@@ -4675,6 +6027,7 @@ static char *repo_label(int i)
     const char *u = repo_urls.v[i], *s;
     if (kinds[i] == PACMAN) return pac_name(i);
     if (kinds[i] == AUR) return xstrdup("aur");
+    if (OTHER(kinds[i])) return xstrdup(is_local(&(struct pkg){ .repo = i }) ? "this file" : kind_name[kinds[i]]);
     s = strrchr(u, '/');
     return xstrdup(s && s[1] ? s + 1 : u);
 }
@@ -4745,7 +6098,7 @@ static int apply(const struct list *order, const struct list *want)
             if (BUILT(kinds[p->repo]) || exists(file = pkg_file(p))) continue;
             base = pac_base(p->repo);
             if (!dir) { dir = xstrdup(file); *strrchr(dir, '/') = 0; }
-            push(&urls, kinds[p->repo] == PACMAN ? fmt("%s/%s", base, p->file) : fmt("%s/%s-%s.apk", base, p->name, p->ver));
+            push(&urls, pkg_url(p));
             push(&files, file);
             if (kinds[p->repo] == PACMAN && !p->sig) { push(&urls, fmt("%s/%s.sig", base, p->file)); push(&files, fmt("%s.sig", file)); }
             free(base);
@@ -4768,11 +6121,40 @@ static int apply(const struct list *order, const struct list *want)
     return 0;
 }
 
+/* deb:NAME, pkgsrc:NAME and the like: the newest NAME in that kind of repo; NULL if arg has no such prefix */
+static struct pkg *by_kind(const char *arg)
+{
+    struct pkg *p = NULL;
+    int k, j;
+    for (k = DEB; k < NKINDS; k++) {
+        size_t kl = strlen(kind_name[k]);
+        if (!strncmp(arg, kind_name[k], kl) && arg[kl] == ':') break;
+    }
+    if (k == NKINDS) return NULL;
+    for (j = 0; j < npkgs; j++)
+        if (kinds[pkgs[j].repo] == k && !strcmp(pkgs[j].name, arg + strlen(kind_name[k]) + 1) && (!p || vercmp(pkgs[j].ver, p->ver) > 0)) p = &pkgs[j];
+    if (!p) die("%s is in no %s repo", arg + strlen(kind_name[k]) + 1, kind_name[k]);
+    return p;
+}
+
 static int cmd_install(int n, char **names)
 {
     struct list order = { 0 }, stack = { 0 }, want = { 0 };
     int i;
     load_index();
+    for (i = 0; i < n; i++) {
+        /* a .deb or .rpm file, or deb:NAME and the like: another system's package, asked for by name */
+        size_t l = strlen(names[i]);
+        struct pkg *p = NULL;
+        if (l > 4 && (!strcmp(names[i] + l - 4, ".deb") || !strcmp(names[i] + l - 4, ".rpm")) && exists(names[i]))
+            p = names[i][l - 1] == 'b' ? deb_local(names[i]) : rpm_local(names[i]);
+        else p = by_kind(names[i]);
+        if (p) {
+            forced = xrealloc(forced, (nforced + 1) * sizeof *forced);
+            forced[nforced++] = p;
+            names[i] = p->name;
+        }
+    }
     for (i = 0; i < n; i++) push(&wanted, names[i]);
     for (i = 0; i < n; i++) prefer_deps(names[i]);
     for (i = 0; i < n; i++) {
@@ -4780,8 +6162,18 @@ static int cmd_install(int n, char **names)
         if (!p) {
             struct dep d;
             dep_parse(names[i], &d);
-            if (!(p = pick(&d))) die("%s is in no repo", names[i]);
+            if (!(p = pick(&d))) {
+                /* none of ours has it: another system's, if one has it by that name */
+                allow_foreign = 1;
+                p = newest(names[i]);
+                allow_foreign = 0;
+                if (!p) die("%s is in no repo", names[i]);
+                forced = xrealloc(forced, (nforced + 1) * sizeof *forced);
+                forced[nforced++] = p;
+            }
         }
+        if (LISTED(kinds[p->repo]))
+            die("%s is in %s's index, which mag lists but cannot install here: mag fetch %s:%s gets it to look at", p->name, kind_name[kinds[p->repo]], kind_name[kinds[p->repo]], p->name);
         push(&want, p->name);
         if (installed(p->name) && !force) {
             char *v = db_get(p->name, "version");
@@ -4806,8 +6198,11 @@ static int cmd_upgrade(void)
     load_index();
     for (i = 0; i < all.n; i++) { char *v = db_get(all.v[i], "port"); if (v) push(&from_ports, all.v[i]); free(v); }
     for (i = 0; i < all.n; i++) {
-        struct pkg *p = newest(all.v[i]);
-        char *v = db_get(all.v[i], "version"), *d = dbdir(all.v[i]), *e = fmt("%s/explicit", d);
+        struct pkg *p;
+        char *v, *d, *e, *fo = db_get(all.v[i], "foreign");
+        if (fo) { free(fo); continue; }           /* another system's package stays as it came, mag install updates it */
+        p = newest(all.v[i]);
+        v = db_get(all.v[i], "version"); d = dbdir(all.v[i]); e = fmt("%s/explicit", d);
         if (exists(e)) push(&want, all.v[i]);
         if (p && v && vercmp(p->ver, v) > 0) plan(p, &order, &stack);
         free(v); free(d); free(e);
@@ -4824,6 +6219,12 @@ static int cmd_update(void)
         char *base, *url, *f, *tmp;
         if (kinds[i] == PACMAN) { bad |= sync_pacman(i); continue; }
         if (kinds[i] == AUR) { bad |= sync_aur(i); continue; }
+        if (kinds[i] == DEB) { bad |= sync_deb(i); continue; }
+        if (kinds[i] == RPM) { bad |= sync_rpm(i); continue; }
+        if (kinds[i] == GENTOO) { bad |= sync_gentoo(i); continue; }
+        if (kinds[i] == PKGSRC) { bad |= sync_pkgsrc(i); continue; }
+        if (kinds[i] == FREEBSD || kinds[i] == DFLY) { bad |= sync_freebsd(i); continue; }
+        if (kinds[i] == OPENBSD) { bad |= sync_openbsd(i); continue; }
         if (kinds[i] != APK) { bad |= kinds[i] == CRUX ? sync_tree(i) : sync_archive(i); continue; }
         base = repo_base(i); url = fmt("%s/APKINDEX.tar.gz", base); f = index_file(i); tmp = fmt("%s.new", f);
         printf("==> %s\n", url);
@@ -4949,14 +6350,20 @@ static int cmd_info(const char *name)
     load_index();
     if (port) push(&from_ports, xstrdup(name));
     free(port);
-    p = newest(name);
+    if (!(p = by_kind(name))) p = newest(name);
+    if (!p) { allow_foreign = 1; p = newest(name); allow_foreign = 0; }
     if (!p && !v) die("%s is in no repo and not installed", name);
     if (p) {
+        char *ru = recipe_url(p);
         printf("%s %s\n", p->name, p->ver);
         if (p->desc) printf("  %s\n", p->desc);
-        if (p->deps) printf("  needs: %s\n", p->deps);
+        if (p->deps) printf("  needs: %s%s\n", p->deps, OTHER(kinds[p->repo]) ? " (that system's names)" : "");
         if (p->size) printf("  size: %s bytes\n", p->size);
         printf("  from: %s%s%s\n", kind_name[kinds[p->repo]], kinds[p->repo] != APK ? " " : "", repo_urls.v[p->repo]);
+        if (ru) printf("  recipe: %s\n", ru);
+        if (LISTED(kinds[p->repo])) printf("  listed only: mag fetch %s:%s gets it to look at\n", kind_name[kinds[p->repo]], p->name);
+        else if (OTHER(kinds[p->repo])) printf("  another system's package: it installs alone, without its dependencies or scripts\n");
+        free(ru);
     } else printf("%s\n", name);
     if (v) printf("  installed: %s\n", v); else puts("  not installed");
     free(v);
@@ -4969,7 +6376,12 @@ static int cmd_search(const char *word)
     load_index();
     for (i = 0; i < npkgs; i++) {
         struct pkg *p = &pkgs[i];
-        if (strstr(p->name, word) || (p->desc && strstr(p->desc, word))) { printf("%s %s  %s\n", p->name, p->ver, p->desc ? p->desc : ""); found = 1; }
+        if (strstr(p->name, word) || (p->desc && strstr(p->desc, word))) {
+            printf("%s %s  %s", p->name, p->ver, p->desc ? p->desc : "");
+            if (OTHER(kinds[p->repo])) printf("  [%s]", kind_name[kinds[p->repo]]);
+            putchar('\n');
+            found = 1;
+        }
     }
     return !found;
 }
@@ -5021,14 +6433,20 @@ static int cmd_fetch(int n, char **names)
     int i;
     load_index();
     for (i = 0; i < n; i++) {
-        struct pkg *p = newest(names[i]);
-        char *file, *base, *url;
+        struct pkg *p = by_kind(names[i]);
+        char *file, *url;
+        int k;
+        if (!p) p = newest(names[i]);
+        if (!p) { allow_foreign = 1; p = newest(names[i]); allow_foreign = 0; }
         if (!p) die("%s is in no repo", names[i]);
-        if (BUILT(kinds[p->repo])) { printf("%s comes from a port tree, it is built and not fetched\n", p->name); continue; }
-        file = pkg_file(p); base = pac_base(p->repo); url = fmt("%s/%s-%s.apk", base, p->name, p->ver);
+        k = kinds[p->repo];
+        if (BUILT(k)) { printf("%s comes from a port tree, it is built and not fetched\n", p->name); continue; }
+        if (k == GENTOO || k == PKGSRC || k == FREEBSD || k == DFLY) { if (fetch_recipe(p)) return 1; continue; }
+        file = pkg_file(p); url = pkg_url(p);
         printf("==> fetching %s\n", url);
         if (download(url, file)) die("could not fetch %s", url);
-        free(file); free(base); free(url);
+        printf("==> %s\n", file);
+        free(file); free(url);
     }
     return 0;
 }
@@ -5065,6 +6483,18 @@ static void usage(void)
          "packages are checked against the OpenPGP keyrings in /etc/mag/keys (*.gpg) and /usr/share/pacman/keyrings, and the\n"
          "hooks in /usr/share/libalpm/hooks run after them. A name in two pacman repos comes from the first one, as in pacman.\n"
          "\"aur https://aur.archlinux.org\" is the AUR: a PKGBUILD is built by makepkg as nobody in /var/cache/mag/aur.\n"
+         "\n"
+         "Other systems' repos come after ours and never stand in for a dependency:\n"
+         "  deb URL SUITE COMPONENT...  Debian or Ubuntu, like deb https://deb.debian.org/debian trixie main; Release is\n"
+         "                              checked against the archive's keyring in /etc/mag/keys or /usr/share/keyrings\n"
+         "  rpm URL                     a repomd repo: Fedora, RHEL, openSUSE (.../releases/43/Everything/x86_64/os)\n"
+         "  gentoo URL                  Gentoo's snapshot, gentoo https://distfiles.gentoo.org/snapshots/gentoo-latest.tar.xz\n"
+         "  pkgsrc URL                  NetBSD's packages, pkgsrc https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/10.0/All\n"
+         "  freebsd URL, dragonfly URL  pkg.freebsd.org/FreeBSD:14:amd64/latest, DragonFly's dports\n"
+         "  openbsd URL                 cdn.openbsd.org/pub/OpenBSD/7.6/packages/amd64\n"
+         "A deb or rpm installs when it is asked for by name (deb:NAME picks the repo) or as a file (mag install ./x.deb),\n"
+         "alone: its dependencies are that system's names and its scripts are not run. The rest is listed for search and\n"
+         "info; mag fetch gets the ebuild or the port's Makefile with its distfiles, checked against their sums.\n"
          "MAG_ROOT installs somewhere else than /, MAG_ARCH overrides the arch, MAG_FETCH is the download command, which gets a file and an url (curl, else wget, else ftp; plain http:// mag fetches itself)");
 }
 
