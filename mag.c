@@ -8810,7 +8810,7 @@ static int kernel_single(int argc, char **argv)
  */
 static void noel_boot(void)
 {
-    static const char *mods[] = { "tmpfs", "fdescfs", "linprocfs", "linsysfs", "linux_common", "linux64", "linux",
+    static const char *mods[] = { "fdescfs", "mqueuefs", "linprocfs", "linsysfs", "linux_common", "linux64", "linux",
         "ntsync", "linux_ntsync", "acpi_ibm", "if_iwlwifi", 0 };
     static const char *hard[][2] = {
         { "security.bsd.see_other_uids", "0" }, { "security.bsd.see_other_gids", "0" },
