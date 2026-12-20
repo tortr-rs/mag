@@ -1,7 +1,7 @@
 mag
 ===
 
-The package manager, one C file. It installs prebuilt packages from apk and pacman repos: it reads their signed
+The package manager, and winchester, the service manager: one C file. It installs prebuilt packages from apk and pacman repos: it reads their signed
 index, works out what a package needs, checks every download against the index and its signature, and puts
 the files in place. gzip, zstd, tar, rsa, ed25519, OpenPGP and plain http are in mag itself; for https it runs a
 download command (curl, else wget, else ftp).
@@ -44,3 +44,54 @@ installed yet waits until the end. Every package keeps its file list in `var/lib
 `owns` and `autoremove` need nothing else.
 
 `MAG_ROOT` installs somewhere else than /, `MAG_ARCH` overrides the arch, `MAG_FETCH` is the download command.
+
+winchester
+----------
+
+mag is also Chamesle's PID 1 and service supervisor. Called as `init` (or running as PID 1) it boots the machine;
+called as `winchester` or `svc`, or as `mag svc` / `mag winchester`, it is the service manager's command:
+
+    svc fire sshd            start, with what it needs (alias: start)
+    svc cease sshd           stop, and what needs it first (alias: stop)
+    svc reload sshd          stop and start again (alias: restart)
+    svc magdump sshd         kill -9 everything of it, no stop scripts, and start it cold
+    svc chamber sshd         start it at boot (alias: enable): a link in /etc/winchester/enabled
+    svc unchamber sshd       (alias: disable)
+    svc status [sshd]        svc list, svc logs [-f] sshd, svc show sshd
+    winchester --standalone  the supervisor without being PID 1, beside OpenRC or any init
+
+It runs the four common service formats where they already are, side by side, and a dependency may name a
+service of any of them:
+
+- OpenRC, `/etc/init.d/<name>`: sourced into `sh` with a small compat prelude, as openrc does, for `depend()`, the
+  variables (`command`, `command_args`, `command_background`, `supervisor=supervise-daemon`, `pidfile`,
+  `command_user`, `respawn_*`...), `/etc/conf.d/<name>` and the script's own `start()`, `stop()` and `*_pre`/`*_post`
+- runit, `/etc/sv/<name>/run`: `finish` with the exit code and signal, `log/run` fed its stdout, `down`
+- dinit, `/etc/dinit.d/<name>`: process, bgprocess, scripted and internal services, `depends-on`, `waits-for`,
+  `restart`, `restart-limit-*`, `logfile`, `pid-file`, `run-as`, `env-file`...
+- systemd, `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system`: Requires,
+  Wants, After, Before, Type simple/exec/forking/oneshot (notify, dbus, idle as simple), the Exec lines with their
+  `- + ! : @` prefixes, PIDFile, User, Group, WorkingDirectory, Environment, EnvironmentFile, Restart, RestartSec,
+  TimeoutStopSec, KillSignal, KillMode, RemainAfterExit, drop-ins and templates (`foo@.service`, `%i %I %n %N %p`)
+
+A service's output is in `/var/log/winchester/<name>.log`, with winchester's own lines about it. Restarts follow the
+format (runit always, a second later if it died fast; supervise-daemon's `respawn_max`; systemd's 5 in 10 seconds;
+dinit's `restart-limit-count`), and stopping sends TERM and CONT to the process group, then KILL after the timeout.
+
+As PID 1 it mounts /proc, /sys, /dev, /dev/pts, /dev/shm, /run and /tmp, sets the hostname, runs
+`/etc/winchester/boot` (fsck, `mount -a`: what the machine needs), applies sysctl.d, starts what is chambered in
+dependency order and reaps orphans. `svc reboot | poweroff | halt`, or TERM and ctrl-alt-del to reboot, USR1 to
+halt, USR2 to power off: the services stop in reverse order, `/etc/winchester/shutdown` runs, then everything left
+gets TERM and KILL, the disks are unmounted and / goes read-only. With nothing chambered, or `single` on the kernel
+line, it gives a shell on the console. Called as `init` when it is not PID 1, it only takes `init 0` and `init 6`.
+
+The mag package brings `/usr/bin/winchester` and `/usr/bin/svc`; `/sbin/init` becomes mag only with the
+winchester-init package (`mag -f install winchester-init`, `-f` because the old init's package owns the file), which
+remembers the old `/sbin/init` and puts it back when it is removed. `init=/usr/bin/winchester` on the kernel line
+tries it for one boot.
+
+    tests/winchester.sh      winchester's tests: all four formats, dependency order, fire, cease, reload, magdump,
+                             crash restarts, and PID 1 inside unshare -Upfrmu
+
+`WINCHESTER_ROOT` puts every path under a directory, `WINCHESTER_SOCK` moves the control socket
+(`/run/winchester.sock`), `WINCHESTER_SH` is the shell for OpenRC scripts.

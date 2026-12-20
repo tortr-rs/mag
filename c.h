@@ -714,13 +714,19 @@ __asm__(".text\n.global c_restore_rt\nc_restore_rt:\n mov $173,%eax\n int $0x80\
 __asm__(".text\n.global c_restore_rt\nc_restore_rt:\n mov $15,%rax\n syscall\n");
 #endif
 #endif
+/* SA_RESTORER, and on i386 SA_SIGINFO too: only then does it build the rt frame c_restore_rt returns from */
+#ifdef __i386__
+#define C_SA_RT (0x04000000 | 4)
+#else
+#define C_SA_RT 0x04000000
+#endif
 struct c_sigaction { sighandler_t handler; unsigned long flags; void (*restorer)(void); unsigned long long mask; };
 sighandler_t signal(int n, sighandler_t f)
 #ifdef C_DECLS_ONLY
 ;
 #else
 {
-    struct c_sigaction new = { f, 0x04000000 | 0x10000000 /* restorer, restart */, c_restore_rt, 0 }, old;
+    struct c_sigaction new = { f, C_SA_RT | 0x10000000 /* restorer, restart */, c_restore_rt, 0 }, old;
     if (fail(sys6(SYS_rt_sigaction, n, (long)&new, (long)&old, 8, 0, 0)) < 0) return SIG_ERR;
     return old.handler;
 }
@@ -5482,7 +5488,7 @@ int sigaction(int n, const struct sigaction *act, struct sigaction *old)
 {
     struct c_sigaction k, ko;
     long r;
-    if (act) { k.handler = act->sa_handler; k.flags = (unsigned long)(unsigned)act->sa_flags | 0x04000000; k.restorer = c_restore_rt; memcpy(&k.mask, act->sa_mask.__bits, 8); }
+    if (act) { k.handler = act->sa_handler; k.flags = (unsigned long)(unsigned)act->sa_flags | C_SA_RT; k.restorer = c_restore_rt; memcpy(&k.mask, act->sa_mask.__bits, 8); }
     r = fail(sys4(SYS_rt_sigaction, n, act ? &k : NULL, old ? &ko : NULL, 8));
     if (r < 0) return -1;
     if (old) { memset(old, 0, sizeof *old); old->sa_handler = ko.handler; old->sa_flags = ko.flags & ~0x04000000UL; memcpy(old->sa_mask.__bits, &ko.mask, 8); }

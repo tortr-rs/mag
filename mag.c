@@ -26,7 +26,7 @@
 #include <sys/wait.h>
 #endif
 
-#define VERSION "0.8"
+#define VERSION "0.9"
 
 static const char *prog = "mag";
 static const char *root = "";                   /* MAG_ROOT without the trailing slash, "" is / */
@@ -6468,6 +6468,7 @@ static void usage(void)
          "  owns PATH         which package a file came from\n"
          "  deps PKG          what it needs, rdeps PKG for what needs it\n"
          "  fetch PKG...      only download them\n"
+         "  svc COMMAND ...   winchester, the service manager (mag is also init, winchester and svc): mag svc help\n"
          "\n"
          "  -n  only say what would happen    -f  go on when files clash or something needs the package\n"
          "  -y  do not ask before installing or removing\n"
@@ -6498,10 +6499,21 @@ static void usage(void)
          "MAG_ROOT installs somewhere else than /, MAG_ARCH overrides the arch, MAG_FETCH is the download command, which gets a file and an url (curl, else wget, else ftp; plain http:// mag fetches itself)");
 }
 
+static int winchester_main(int argc, char **argv);
+
+/* one binary, several names: init and winchester (or svc) are the service manager further down */
+static int called(const char *a0, const char *name)
+{
+    size_t l = strlen(a0), n = strlen(name);
+    return l >= n && !strcmp(a0 + l - n, name) && (l == n || a0[l - n - 1] == '/');
+}
+
 int main(int argc, char **argv)
 {
     const char *r = getenv("MAG_ROOT");
     int i = 1, rc;
+    if (getpid() == 1 || called(argv[0], "init") || called(argv[0], "winchester") || called(argv[0], "svc")) return winchester_main(argc, argv);
+    if (argc > 1 && (!strcmp(argv[1], "winchester") || !strcmp(argv[1], "svc"))) return winchester_main(argc - 1, argv + 1);
     umask(022); /* a 077 umask under doas left the caches hooks make (mime, fonts) root-only */
     if (r && strcmp(r, "/")) { char *rr = xstrdup(r), *s = rr + strlen(rr); while (s > rr + 1 && s[-1] == '/') *--s = 0; root = rr; }
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
@@ -6557,4 +6569,2559 @@ int main(int argc, char **argv)
     }
     fflush(stdout);
     return rc;
+}
+
+/* ================================================================ winchester
+ * Chamesle's PID 1 and service supervisor, inside mag: run as init, winchester or svc, or as mag svc.
+ *
+ * it reads the four common service formats where they already live and runs them side by side:
+ *   /etc/init.d/<name>                      OpenRC scripts (sourced into sh with a small compat prelude)
+ *   /etc/sv/<name>/run                      runit service directories (run, finish, log/run, down)
+ *   /etc/dinit.d/<name>                     dinit service files
+ *   /etc/systemd/system/<name>.service      systemd units (also /run/systemd/system, /usr/lib/systemd/system,
+ *                                           /lib/systemd/system; drop-ins in <unit>.d/NAME.conf; templates foo@.service)
+ * the first one found, in that order, is the service.
+ *
+ * one vocabulary for all of them: fire (start), cease (stop), reload (restart), magdump (kill -9 and cold start),
+ * chamber (enable), unchamber (disable), status, list, logs. as PID 1 it mounts the API filesystems, sets the
+ * hostname, applies sysctl, starts what is chambered in /etc/winchester/enabled in dependency order, reaps
+ * orphans and powers the machine off or reboots it on signal. --standalone runs the same supervisor as an
+ * ordinary process, for testing or for running beside another init. */
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(LIBC)
+#define W_NSEC(st) (st).st_mtime_nsec
+#else
+#include <grp.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <time.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/reboot.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#define W_NSEC(st) (st).st_mtim.tv_nsec
+#define W_SYS_reboot SYS_reboot
+#define W_SYS_umount2 SYS_umount2
+#define W_SYS_getpgid SYS_getpgid
+#define sys1(n, a) syscall(n, a)
+#define sys2(n, a, b) syscall(n, a, b)
+#define sys4(n, a, b, c, d) syscall(n, a, b, c, d)
+#endif
+
+#define W_VERSION VERSION
+
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(LIBC)
+#ifdef __i386__
+#define W_SYS_reboot 88
+#define W_SYS_umount2 52
+#define W_SYS_getpgid 132
+#else
+#define W_SYS_reboot 169
+#define W_SYS_umount2 166
+#define W_SYS_getpgid 121
+#endif
+#endif
+static long w_getpgid(pid_t p) { return sys1(W_SYS_getpgid, p); }
+static long w_reboot(long how) { return sys4(W_SYS_reboot, 0xfee1dead, 672274793, how, 0); }
+static long w_umount_detach(const char *p) { return sys2(W_SYS_umount2, p, 2 /* MNT_DETACH */); }
+#define W_RB_AUTOBOOT 0x01234567
+#define W_RB_HALT 0xcdef0123
+#define W_RB_POWEROFF 0x4321fedc
+#define W_RB_CAD_OFF 0
+#define W_MS_RDONLY 1
+#define W_MS_NOSUID 2
+#define W_MS_NODEV 4
+#define W_MS_NOEXEC 8
+#define W_MS_REMOUNT 32
+#define W_MNT_DETACH 2
+#define W_SO_PEERCRED 17
+#define W_PR_SET_CHILD_SUBREAPER 36
+#ifndef SIGUSR1
+#define SIGUSR1 10
+#endif
+#ifndef SIGUSR2
+#define SIGUSR2 12
+#endif
+#ifndef SIGCONT
+#define SIGCONT 18
+#endif
+#ifndef SIGPIPE
+#define SIGPIPE 13
+#endif
+#ifndef SIGHUP
+#define SIGHUP 1
+#endif
+
+/* the OpenRC compat prelude: $1 service name, $2 script, $3 function to run (or __wch_parse), $4 root prefix */
+static const char RC_PRELUDE[] =
+    "RC_SVCNAME=$1 SVCNAME=$1 RC_SERVICE=$2 RC_CMD=$3 __wch_root=$4\n"
+    "RC_RUNLEVEL=default RC_UNAME=Linux RC_GOT_FUNCTIONS=yes RC_LIBEXECDIR=/usr/lib/rc\n"
+    "export RC_SVCNAME SVCNAME RC_SERVICE RC_CMD RC_RUNLEVEL RC_UNAME\n"
+    "__wch_state=$__wch_root/run/winchester/state/$1\n"
+    "ebegin() { printf ' * %s ...\\n' \"$*\" >&2; }\n"
+    "eend() { __wch_r=${1:-0}; [ $# -gt 0 ] && shift; if [ \"$__wch_r\" != 0 ] && [ $# -gt 0 ]; then printf ' * %s\\n' \"$*\" >&2; fi; return \"$__wch_r\"; }\n"
+    "ewend() { eend \"$@\"; }\n"
+    "einfo() { printf ' * %s\\n' \"$*\" >&2; }\n"
+    "einfon() { printf ' * %s' \"$*\" >&2; }\n"
+    "ewarn() { printf ' * %s\\n' \"$*\" >&2; }\n"
+    "ewarnn() { printf ' * %s' \"$*\" >&2; }\n"
+    "eerror() { printf ' * %s\\n' \"$*\" >&2; }\n"
+    "eerrorn() { printf ' * %s' \"$*\" >&2; }\n"
+    "veinfo() { :; }\n"
+    "vewarn() { :; }\n"
+    "vebegin() { :; }\n"
+    "veend() { return \"${1:-0}\"; }\n"
+    "vewend() { return \"${1:-0}\"; }\n"
+    "eindent() { :; }\n"
+    "eoutdent() { :; }\n"
+    "esyslog() { :; }\n"
+    "yesno() {\n"
+    "\t[ -z \"$1\" ] && return 1\n"
+    "\tcase \"$1\" in\n"
+    "\t[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) return 0 ;;\n"
+    "\t[Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|0) return 1 ;;\n"
+    "\tesac\n"
+    "\tcase \"$1\" in *[!A-Za-z0-9_]*) return 1 ;; esac\n"
+    "\teval \"__wch_v=\\${$1-}\"\n"
+    "\tcase \"$__wch_v\" in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) return 0 ;; esac\n"
+    "\treturn 1\n"
+    "}\n"
+    "get_bootparam() { for __wch_w in $(cat /proc/cmdline 2>/dev/null); do case \"$__wch_w\" in \"$1\"|\"$1\"=*) return 0 ;; esac; done; return 1; }\n"
+    "service_set_value() { mkdir -p \"$__wch_state\" && printf '%s\\n' \"$2\" >\"$__wch_state/$1\"; }\n"
+    "service_get_value() { cat \"$__wch_state/$1\" 2>/dev/null; }\n"
+    "mark_service_started() { :; }\n"
+    "mark_service_stopped() { :; }\n"
+    "mark_service_inactive() { :; }\n"
+    "mark_service_failed() { :; }\n"
+    "checkpath() {\n"
+    "\t__wch_t= __wch_m= __wch_o=\n"
+    "\twhile [ $# -gt 0 ]; do\n"
+    "\t\tcase \"$1\" in\n"
+    "\t\t-d|--directory|-D|--directory-truncate) __wch_t=d ;;\n"
+    "\t\t-f|--file|-F|--file-truncate) __wch_t=f ;;\n"
+    "\t\t-p|--pipe) __wch_t=p ;;\n"
+    "\t\t-m|--mode) __wch_m=$2; shift ;;\n"
+    "\t\t-o|--owner) __wch_o=$2; shift ;;\n"
+    "\t\t--) shift; break ;;\n"
+    "\t\t-*) ;;\n"
+    "\t\t*) break ;;\n"
+    "\t\tesac\n"
+    "\t\tshift\n"
+    "\tdone\n"
+    "\tfor __wch_p; do\n"
+    "\t\tcase \"$__wch_t\" in\n"
+    "\t\td) mkdir -p \"$__wch_p\" ;;\n"
+    "\t\tf) [ -e \"$__wch_p\" ] || : >\"$__wch_p\" ;;\n"
+    "\t\tp) [ -p \"$__wch_p\" ] || mkfifo \"$__wch_p\" ;;\n"
+    "\t\tesac || return 1\n"
+    "\t\t[ -n \"$__wch_m\" ] && chmod \"$__wch_m\" \"$__wch_p\"\n"
+    "\t\t[ -n \"$__wch_o\" ] && chown \"$__wch_o\" \"$__wch_p\"\n"
+    "\tdone\n"
+    "\treturn 0\n"
+    "}\n"
+    "__wch_main() {\n"
+    "\tif [ \"$supervisor\" = supervise-daemon ] && [ -n \"$command_args_foreground\" ]; then\n"
+    "\t\teval \"exec \\\"\\$command\\\" $command_args_foreground\"\n"
+    "\tfi\n"
+    "\teval \"exec \\\"\\$command\\\" $command_args\"\n"
+    "}\n"
+    "default_start() {\n"
+    "\tif [ \"$supervisor\" = supervise-daemon ] || yesno \"$command_background\"; then\n"
+    "\t\tmkdir -p \"$__wch_state\"\n"
+    "\t\t( __wch_main ) &\n"
+    "\t\techo $! >\"$__wch_state/pid\"\n"
+    "\t\t[ -n \"$pidfile\" ] && echo $! >\"$pidfile\"\n"
+    "\t\treturn 0\n"
+    "\tfi\n"
+    "\t( __wch_main )\n"
+    "}\n"
+    "default_stop() { :; }\n"
+    "need() { for __wch_a; do printf 'need %s\\036' \"$__wch_a\" >&9; done; }\n"
+    "use() { for __wch_a; do printf 'use %s\\036' \"$__wch_a\" >&9; done; }\n"
+    "want() { for __wch_a; do printf 'want %s\\036' \"$__wch_a\" >&9; done; }\n"
+    "after() { for __wch_a; do printf 'after %s\\036' \"$__wch_a\" >&9; done; }\n"
+    "before() { for __wch_a; do printf 'before %s\\036' \"$__wch_a\" >&9; done; }\n"
+    "provide() { for __wch_a; do printf 'provide %s\\036' \"$__wch_a\" >&9; done; }\n"
+    "keyword() { :; }\n"
+    "config() { :; }\n"
+    "[ -r \"$__wch_root/etc/rc.conf\" ] && . \"$__wch_root/etc/rc.conf\"\n"
+    "case \"$RC_SVCNAME\" in *.*) [ -r \"$__wch_root/etc/conf.d/${RC_SVCNAME%%.*}\" ] && . \"$__wch_root/etc/conf.d/${RC_SVCNAME%%.*}\" ;; esac\n"
+    "[ -r \"$__wch_root/etc/conf.d/$RC_SVCNAME\" ] && . \"$__wch_root/etc/conf.d/$RC_SVCNAME\"\n"
+    ". \"$RC_SERVICE\"\n"
+    "if [ \"$RC_CMD\" = __wch_parse ]; then\n"
+    "\tif type depend >/dev/null 2>&1; then depend; fi\n"
+    "\tfor __wch_n in command command_args command_args_foreground command_background pidfile command_user directory output_log error_log supervisor respawn_delay respawn_max respawn_period description stopsig retry; do\n"
+    "\t\teval \"__wch_x=\\${$__wch_n-}\"\n"
+    "\t\tprintf 'var %s=%s\\036' \"$__wch_n\" \"$__wch_x\" >&9\n"
+    "\tdone\n"
+    "\texit 0\n"
+    "fi\n"
+    "\"$RC_CMD\"\n"
+;
+
+/* ---------------------------------------------------------------- small things */
+
+static const char *R = "";          /* root prefix: WINCHESTER_ROOT, for tests */
+static const char *SH = "/bin/sh";  /* WINCHESTER_SH */
+static char *sockpath;
+static int pid1, mypid, mypgid, shutting, shut_how, subreaper;
+static long long w_now, shut_deadline;
+
+static void *w_xmalloc(size_t n)
+{
+    void *p = malloc(n ? n : 1);
+    if (!p) { write(2, "winchester: out of memory\n", 26); _exit(111); }
+    return p;
+}
+static void *w_xrealloc(void *p, size_t n)
+{
+    p = realloc(p, n ? n : 1);
+    if (!p) { write(2, "winchester: out of memory\n", 26); _exit(111); }
+    return p;
+}
+static void *w_xcalloc(size_t n) { void *p = w_xmalloc(n); memset(p, 0, n); return p; }
+static char *w_xstrdup(const char *s) { size_t n = strlen(s) + 1; char *p = w_xmalloc(n); memcpy(p, s, n); return p; }
+static char *w_xstrndup(const char *s, size_t n) { char *p = w_xmalloc(n + 1); memcpy(p, s, n); p[n] = 0; return p; }
+static char *w_fmt(const char *f, ...)
+{
+    char t[8192]; va_list ap;
+    va_start(ap, f); vsnprintf(t, sizeof t, f, ap); va_end(ap);
+    return w_xstrdup(t);
+}
+#define rp(...) rootpath(w_fmt(__VA_ARGS__))
+static char *rootpath(char *p) { if (!*R) return p; char *q = w_fmt("%s%s", R, p); free(p); return q; }
+static void setstr(char **dst, const char *v) { free(*dst); *dst = v ? w_xstrdup(v) : 0; }
+
+static long long mono(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+struct w_buf { char *p; size_t n, cap; };
+static void bput(struct w_buf *b, const char *s, size_t n)
+{
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = w_xrealloc(b->p, b->cap); }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void bprintf(struct w_buf *b, const char *f, ...)
+{
+    char t[4096]; va_list ap;
+    va_start(ap, f); int n = vsnprintf(t, sizeof t, f, ap); va_end(ap);
+    if (n > (int)sizeof t - 1) n = sizeof t - 1;
+    if (n > 0) bput(b, t, n);
+}
+
+static void w_say(const char *f, ...)
+{
+    char t[2048]; va_list ap;
+    int n = snprintf(t, sizeof t, "winchester: ");
+    va_start(ap, f); n += vsnprintf(t + n, sizeof t - n - 1, f, ap); va_end(ap);
+    if (n > (int)sizeof t - 2) n = sizeof t - 2;
+    t[n++] = '\n';
+    write(2, t, n);
+}
+
+typedef struct { char **v; int n, cap; } strv;
+static void sv_add(strv *l, const char *s)
+{
+    if (l->n + 2 > l->cap) { l->cap = l->cap ? l->cap * 2 : 8; l->v = w_xrealloc(l->v, l->cap * sizeof *l->v); }
+    l->v[l->n++] = w_xstrdup(s); l->v[l->n] = 0;
+}
+static void sv_free(strv *l) { for (int i = 0; i < l->n; i++) free(l->v[i]); free(l->v); l->v = 0; l->n = l->cap = 0; }
+static int sv_has(const strv *l, const char *s) { for (int i = 0; i < l->n; i++) if (!strcmp(l->v[i], s)) return 1; return 0; }
+static void sv_uadd(strv *l, const char *s) { if (!sv_has(l, s)) sv_add(l, s); }
+static void sv_words(strv *l, const char *s)   /* whitespace separated words; an empty value empties the list */
+{
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) { sv_free(l); return; }
+    while (*s) {
+        const char *e = s;
+        while (*e && *e != ' ' && *e != '\t') e++;
+        char *w = w_xstrndup(s, e - s); sv_uadd(l, w); free(w);
+        s = e; while (*s == ' ' || *s == '\t') s++;
+    }
+}
+static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* the names in a directory, sorted, without dot files */
+static int listdir(const char *dir, strv *out)
+{
+    DIR *d = opendir(dir); struct dirent *e;
+    if (!d) return -1;
+    while ((e = readdir(d))) if (e->d_name[0] != '.') sv_add(out, e->d_name);
+    closedir(d);
+    if (out->n) qsort(out->v, out->n, sizeof *out->v, cmpstr);
+    return 0;
+}
+
+static char *readfile(const char *p)
+{
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t n = 0, cap = 4096; char *b = w_xmalloc(cap);
+    for (;;) {
+        if (n + 1 >= cap) { cap *= 2; b = w_xrealloc(b, cap); }
+        ssize_t r = read(fd, b + n, cap - n - 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        n += r;
+    }
+    close(fd); b[n] = 0;
+    return b;
+}
+static int isreg(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode); }
+static int isdir(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
+static int isexec(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111); }
+static long long mtimeof(const char *p)
+{
+    struct stat st;
+    if (stat(p, &st)) return 0;
+    return (long long)st.st_mtime * 1000000000LL + W_NSEC(st);
+}
+static void mkdirp(const char *path, int mode)
+{
+    char *p = w_xstrdup(path);
+    for (char *s = p + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0755); *s = '/'; }
+    mkdir(p, mode);
+    free(p);
+}
+static char *w_trim(char *s)
+{
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+    return s;
+}
+static int w_yes(const char *v)
+{
+    return v && (!strcasecmp(v, "yes") || !strcasecmp(v, "true") || !strcasecmp(v, "on") || !strcmp(v, "1"));
+}
+static int validname(const char *n)
+{
+    if (!*n || *n == '.' || *n == '-' || strlen(n) > 200) return 0;
+    for (; *n; n++) if (*n == '/' || *n <= ' ' || *n == '\\') return 0;
+    return 1;
+}
+
+static const struct { const char *n; int s; } signames[] = {
+    {"HUP", 1}, {"INT", 2}, {"QUIT", 3}, {"KILL", 9}, {"USR1", 10}, {"USR2", 12}, {"TERM", 15},
+    {"CONT", 18}, {"STOP", 19}, {"WINCH", 28}, {"PWR", 30}, {0, 0}
+};
+static int parse_signal(const char *v, int w_def)
+{
+    if (!v || !*v) return w_def;
+    if (*v >= '0' && *v <= '9') { int n = atoi(v); return n > 0 && n < 65 ? n : w_def; }
+    if (!strncasecmp(v, "SIG", 3)) v += 3;
+    for (int i = 0; signames[i].n; i++) if (!strcasecmp(v, signames[i].n)) return signames[i].s;
+    return w_def;
+}
+
+/* "5", "5s", "300ms", "1min 30s", "2.5": milliseconds. unit_ms is what a bare number counts. 0 means no limit */
+static long parse_span(const char *s, long unit_ms)
+{
+    if (!s) return 0;
+    while (*s == ' ') s++;
+    if (!strcmp(s, "infinity")) return 0;
+    long total = 0;
+    while (*s) {
+        while (*s == ' ') s++;
+        if (!*s) break;
+        if (!(*s >= '0' && *s <= '9') && *s != '.') return total;
+        long ip = 0, frac = 0, fd = 1;
+        while (*s >= '0' && *s <= '9') ip = ip * 10 + (*s++ - '0');
+        if (*s == '.') { s++; while (*s >= '0' && *s <= '9') { if (fd < 1000000) { frac = frac * 10 + (*s - '0'); fd *= 10; } s++; } }
+        while (*s == ' ') s++;
+        const char *u = s;
+        while ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z')) s++;
+        size_t ul = s - u; long m = unit_ms;
+        if (ul) {
+            if (!strncmp(u, "us", ul) || !strncmp(u, "usec", ul)) m = 0;
+            else if (!strncmp(u, "ms", ul) || !strncmp(u, "msec", ul)) m = 1;
+            else if (!strncmp(u, "s", ul) || !strncmp(u, "sec", ul) || !strncmp(u, "second", ul) || !strncmp(u, "seconds", ul)) m = 1000;
+            else if (!strncmp(u, "m", ul) || !strncmp(u, "min", ul) || !strncmp(u, "minute", ul) || !strncmp(u, "minutes", ul)) m = 60000;
+            else if (!strncmp(u, "h", ul) || !strncmp(u, "hr", ul) || !strncmp(u, "hour", ul) || !strncmp(u, "hours", ul)) m = 3600000;
+            else if (!strncmp(u, "d", ul) || !strncmp(u, "day", ul) || !strncmp(u, "days", ul)) m = 86400000;
+        }
+        total += ip * m + frac * m / fd;
+    }
+    return total;
+}
+
+static void dur(long long ms, char *out, size_t cap)
+{
+    long long s = ms / 1000;
+    if (s < 60) snprintf(out, cap, "%llds", s);
+    else if (s < 3600) snprintf(out, cap, "%lldm%02llds", s / 60, s % 60);
+    else if (s < 86400) snprintf(out, cap, "%lldh%02lldm", s / 3600, s / 60 % 60);
+    else snprintf(out, cap, "%lldd%02lldh", s / 86400, s / 3600 % 24);
+}
+
+/* ---------------------------------------------------------------- services */
+
+enum { F_BUILTIN, F_OPENRC, F_RUNIT, F_DINIT, F_SYSTEMD };
+static const char *fmtname[] = { "builtin", "openrc", "runit", "dinit", "systemd" };
+enum { K_PROCESS, K_FORKING, K_ONESHOT, K_SCRIPTED, K_INTERNAL };
+static const char *kindname[] = { "process", "forking", "oneshot", "scripted", "internal" };
+enum { RS_NO, RS_FAIL, RS_ALWAYS, RS_ABNORMAL, RS_SUCCESS };
+static const char *rsname[] = { "no", "on-failure", "always", "on-abnormal", "on-success" };
+enum { S_STOPPED, S_STARTING, S_RUNNING, S_DONE, S_STOPPING, S_WAITING, S_FAILED };
+static const char *stname[] = { "stopped", "starting", "running", "done", "stopping", "restarting", "failed" };
+enum { P_NONE, P_PRE, P_START, P_POST, P_STOP, P_KILL, P_FINISH };
+
+#define CF_IGN 1      /* systemd '-': a failure does not count */
+#define CF_ROOT 2     /* systemd '+', and OpenRC's start_pre and friends: not as User= */
+#define CF_RCFN 4     /* an OpenRC function: line is its name */
+#define CF_EXEC 8     /* a file run as it is (runit run and finish) */
+#define CF_NOENV 16   /* no $VAR expansion (systemd ':', dinit without sub-vars) */
+#define CF_ARGV0 32   /* systemd '@': the second word is argv[0] */
+
+struct w_cmd { char *line; int fl; };
+typedef struct { struct w_cmd *c; int n; } cmdv;
+static void cv_add(cmdv *l, const char *line, int fl)
+{
+    l->c = w_xrealloc(l->c, (l->n + 1) * sizeof *l->c);
+    l->c[l->n].line = w_xstrdup(line); l->c[l->n].fl = fl; l->n++;
+}
+static void cv_free(cmdv *l) { for (int i = 0; i < l->n; i++) free(l->c[i].line); free(l->c); l->c = 0; l->n = 0; }
+
+struct w_def {    /* what a service file says */
+    int w_fmt, kind, restart, remain, down, console;
+    char *path, *dir, *inst, *desc, *pidfile, *user, *group, *workdir, *logfile, *logrun, *tty;
+    long long mtime;
+    strv need, want, use, after, before, provide, env, envfile;
+    cmdv pre, start, post, stop, finish;
+    long restart_ms, stop_ms, start_ms, limit_ms;
+    int killsig, killgroup, limit_n, workdir_opt;
+};
+struct svc {
+    char *name;
+    struct w_def d;
+    int state, phase, pi, want, queued, stopq, crash, killed, foreign, vis, rank;
+    pid_t pid, apid, lpid, pgid;
+    int lfd[2];
+    long long since, deadline, next_try, hist[16];
+    int nhist, restarts, laststatus;
+    char *err;
+};
+static struct svc **S; static int nS;
+
+static void def_init(struct w_def *d)
+{
+    memset(d, 0, sizeof *d);
+    d->restart_ms = 100; d->stop_ms = 10000; d->killsig = SIGTERM; d->killgroup = 1;
+    d->limit_n = 5; d->limit_ms = 10000;
+}
+static void def_free(struct w_def *d)
+{
+    free(d->path); free(d->dir); free(d->inst); free(d->desc); free(d->pidfile); free(d->user); free(d->group);
+    free(d->workdir); free(d->logfile); free(d->logrun); free(d->tty);
+    sv_free(&d->need); sv_free(&d->want); sv_free(&d->use); sv_free(&d->after); sv_free(&d->before);
+    sv_free(&d->provide); sv_free(&d->env); sv_free(&d->envfile);
+    cv_free(&d->pre); cv_free(&d->start); cv_free(&d->post); cv_free(&d->stop); cv_free(&d->finish);
+}
+
+static char *logpath(struct svc *s) { return s->d.logfile ? w_xstrdup(s->d.logfile) : rp("/var/log/winchester/%s.log", s->name); }
+static int openlog_fd(struct svc *s)
+{
+    char *p = logpath(s), *sl = strrchr(p, '/');
+    if (sl && sl != p) { *sl = 0; mkdirp(p, 0755); *sl = '/'; }
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY, 0640);
+    free(p);
+    if (fd < 0) fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    return fd;
+}
+static void svclog(struct svc *s, const char *f, ...)
+{
+    char t[2048]; va_list ap; time_t tt = time(0); struct tm tm;
+    localtime_r(&tt, &tm);
+    int n = strftime(t, 64, "[winchester %Y-%m-%d %H:%M:%S] ", &tm);
+    va_start(ap, f); n += vsnprintf(t + n, sizeof t - n - 1, f, ap); va_end(ap);
+    if (n > (int)sizeof t - 2) n = sizeof t - 2;
+    t[n++] = '\n';
+    int fd = openlog_fd(s);
+    if (fd >= 0) { write(fd, t, n); close(fd); }
+    t[n - 1] = 0;
+    w_say("%s: %s", s->name, strchr(t, ']') + 2);
+}
+
+/* ---------------------------------------------------------------- word splitting and the environment */
+
+static const char *env_get(const strv *e, const char *k)
+{
+    size_t l = strlen(k);
+    for (int i = 0; i < e->n; i++) if (!strncmp(e->v[i], k, l) && e->v[i][l] == '=') return e->v[i] + l + 1;
+    return 0;
+}
+static void env_set(strv *e, const char *kv)
+{
+    const char *eq = strchr(kv, '=');
+    if (!eq || eq == kv) return;
+    size_t l = eq - kv + 1;
+    for (int i = 0; i < e->n; i++) if (!strncmp(e->v[i], kv, l)) { free(e->v[i]); e->v[i] = w_xstrdup(kv); return; }
+    sv_add(e, kv);
+}
+
+/* split a command line the way systemd does: quotes, backslash escapes, ${VAR} as one word, $VAR alone as many.
+ * env NULL: no variables at all */
+static void split_cmd(const char *s, const strv *env, strv *out)
+{
+    struct w_buf w = {0}; int inword = 0;
+    #define FLUSH() do { if (inword) { sv_add(out, w.p ? w.p : ""); w.n = 0; if (w.p) w.p[0] = 0; inword = 0; } } while (0)
+    while (*s) {
+        char c = *s;
+        if (c == ' ' || c == '\t' || c == '\n') { FLUSH(); s++; continue; }
+        if (c == '"' || c == '\'') {
+            char q = c; s++; inword = 1;
+            while (*s && *s != q) {
+                if (*s == '\\' && s[1]) {
+                    s++; char e = *s++;
+                    char r = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e;
+                    bput(&w, &r, 1); continue;
+                }
+                if (*s == '$' && env && q == '"') goto var;
+                bput(&w, s++, 1); continue;
+            var:
+                if (s[1] == '$') { bput(&w, "$", 1); s += 2; continue; }
+                if (s[1] == '{') {
+                    const char *e = strchr(s + 2, '}');
+                    if (!e) { bput(&w, s++, 1); continue; }
+                    char *k = w_xstrndup(s + 2, e - s - 2); const char *v = env_get(env, k); free(k);
+                    if (v) bput(&w, v, strlen(v));
+                    s = e + 1; continue;
+                }
+                {
+                    const char *e = s + 1;
+                    while ((*e >= 'A' && *e <= 'Z') || (*e >= 'a' && *e <= 'z') || (*e >= '0' && *e <= '9') || *e == '_') e++;
+                    if (e == s + 1) { bput(&w, s++, 1); continue; }
+                    char *k = w_xstrndup(s + 1, e - s - 1); const char *v = env_get(env, k); free(k);
+                    if (v) bput(&w, v, strlen(v));
+                    s = e; continue;
+                }
+            }
+            if (*s) s++;
+            continue;
+        }
+        if (c == '\\' && s[1]) {
+            s++; char e = *s++;
+            char r = e == 'n' ? '\n' : e == 't' ? '\t' : e;
+            if (e == '\n') continue;
+            bput(&w, &r, 1); inword = 1; continue;
+        }
+        if (c == '$' && env) {
+            if (s[1] == '$') { bput(&w, "$", 1); s += 2; inword = 1; continue; }
+            if (s[1] == '{') {
+                const char *e = strchr(s + 2, '}');
+                if (e) {
+                    char *k = w_xstrndup(s + 2, e - s - 2); const char *v = env_get(env, k); free(k);
+                    if (v) bput(&w, v, strlen(v));
+                    s = e + 1; inword = 1; continue;
+                }
+            } else {
+                const char *e = s + 1;
+                while ((*e >= 'A' && *e <= 'Z') || (*e >= 'a' && *e <= 'z') || (*e >= '0' && *e <= '9') || *e == '_') e++;
+                if (e > s + 1) {
+                    char *k = w_xstrndup(s + 1, e - s - 1); const char *v = env_get(env, k); free(k);
+                    int alone = !inword && (!*e || *e == ' ' || *e == '\t' || *e == '\n');
+                    if (alone) {   /* $VAR as a word of its own: split at whitespace, maybe into nothing */
+                        if (v) { strv tmp = {0}; sv_words(&tmp, v); for (int i = 0; i < tmp.n; i++) sv_add(out, tmp.v[i]); sv_free(&tmp); }
+                    } else {
+                        if (v) bput(&w, v, strlen(v));
+                        inword = 1;
+                    }
+                    s = e; continue;
+                }
+            }
+        }
+        bput(&w, s++, 1); inword = 1;
+    }
+    FLUSH();
+    #undef FLUSH
+    free(w.p);
+}
+
+/* KEY=VALUE lines, as systemd's EnvironmentFile and dinit's env-file read them */
+static int env_file(strv *e, const char *path)
+{
+    char *t = readfile(path);
+    if (!t) return -1;
+    for (char *l = strtok(t, "\n"); l; l = strtok(0, "\n")) {
+        char *s = w_trim(l);
+        if (!*s || *s == '#' || *s == ';') continue;
+        if (!strncmp(s, "export ", 7)) s = w_trim(s + 7);
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = w_trim(s), *v = w_trim(eq + 1);
+        size_t vl = strlen(v);
+        if (vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { v[vl - 1] = 0; v++; }
+        char *kv = w_fmt("%s=%s", k, v); env_set(e, kv); free(kv);
+    }
+    free(t);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- finding a service */
+
+static const char *sd_dirs[] = { "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", 0 };
+
+static char *strip_service(const char *n)
+{
+    size_t l = strlen(n);
+    if (l > 8 && !strcmp(n + l - 8, ".service")) return w_xstrndup(n, l - 8);
+    return w_xstrdup(n);
+}
+static int is_unit_other(const char *n)    /* foo.target, foo.socket: systemd units winchester has no use for */
+{
+    const char *d = strrchr(n, '.');
+    if (!d) return 0;
+    static const char *k[] = { ".target", ".socket", ".mount", ".device", ".slice", ".scope", ".path", ".timer", ".swap", ".automount", 0 };
+    for (int i = 0; k[i]; i++) if (!strcmp(d, k[i])) return 1;
+    return 0;
+}
+
+/* which file is the service: returns the format, path in *path */
+static int discover(const char *name, char **path)
+{
+    char *p;
+    size_t nl = strlen(name);
+    if (!(nl > 3 && !strcmp(name + nl - 3, ".sh"))) {
+        p = rp("/etc/init.d/%s", name);
+        if (isreg(p)) { *path = p; return F_OPENRC; }
+        free(p);
+    }
+    p = rp("/etc/sv/%s/run", name);
+    if (isreg(p)) { *path = p; return F_RUNIT; }
+    free(p);
+    p = rp("/etc/dinit.d/%s", name);
+    if (isreg(p)) { *path = p; return F_DINIT; }
+    free(p);
+    for (int i = 0; sd_dirs[i]; i++) {
+        p = rp("%s/%s.service", sd_dirs[i], name);
+        if (isreg(p)) { *path = p; return F_SYSTEMD; }
+        free(p);
+    }
+    const char *at = strchr(name, '@');
+    if (at && at[1]) {
+        for (int i = 0; sd_dirs[i]; i++) {
+            p = rp("%s/%.*s@.service", sd_dirs[i], (int)(at - name), name);
+            if (isreg(p)) { *path = p; return F_SYSTEMD; }
+            free(p);
+        }
+    }
+    return -1;
+}
+
+/* every service there is, by name, with its format */
+static void discover_all(strv *names, strv *fmts)
+{
+    strv l = {0}; char *d;
+    d = rp("/etc/init.d"); listdir(d, &l);
+    for (int i = 0; i < l.n; i++) {
+        size_t n = strlen(l.v[i]); char *p = w_fmt("%s/%s", d, l.v[i]);
+        if (!(n > 3 && !strcmp(l.v[i] + n - 3, ".sh")) && isexec(p) && !sv_has(names, l.v[i])) { sv_add(names, l.v[i]); sv_add(fmts, "openrc"); }
+        free(p);
+    }
+    free(d); sv_free(&l);
+    d = rp("/etc/sv"); listdir(d, &l);
+    for (int i = 0; i < l.n; i++) {
+        char *p = w_fmt("%s/%s/run", d, l.v[i]);
+        if (isreg(p) && !sv_has(names, l.v[i])) { sv_add(names, l.v[i]); sv_add(fmts, "runit"); }
+        free(p);
+    }
+    free(d); sv_free(&l);
+    d = rp("/etc/dinit.d"); listdir(d, &l);
+    for (int i = 0; i < l.n; i++) {
+        char *p = w_fmt("%s/%s", d, l.v[i]);
+        if (isreg(p) && !sv_has(names, l.v[i])) { sv_add(names, l.v[i]); sv_add(fmts, "dinit"); }
+        free(p);
+    }
+    free(d); sv_free(&l);
+    for (int j = 0; sd_dirs[j]; j++) {
+        d = rp("%s", sd_dirs[j]); listdir(d, &l);
+        for (int i = 0; i < l.n; i++) {
+            size_t n = strlen(l.v[i]);
+            if (n <= 8 || strcmp(l.v[i] + n - 8, ".service") || l.v[i][n - 9] == '@') continue;
+            char *p = w_fmt("%s/%s", d, l.v[i]), *nm = w_xstrndup(l.v[i], n - 8);
+            if (isreg(p) && !sv_has(names, nm)) { sv_add(names, nm); sv_add(fmts, "systemd"); }
+            free(p); free(nm);
+        }
+        free(d); sv_free(&l);
+    }
+}
+
+/* ---------------------------------------------------------------- OpenRC */
+
+static int has_fn(const char *text, const char *fn)   /* a line "fn() {", "fn ()" ... */
+{
+    size_t l = strlen(fn);
+    for (const char *s = text; s && *s; ) {
+        while (*s == ' ' || *s == '\t') s++;
+        if (!strncmp(s, fn, l)) {
+            const char *e = s + l;
+            while (*e == ' ' || *e == '\t') e++;
+            if (*e == '(') { e++; while (*e == ' ' || *e == '\t') e++; if (*e == ')') return 1; }
+        }
+        s = strchr(s, '\n'); if (s) s++;
+    }
+    return 0;
+}
+
+/* run the script under sh in parse mode and read back what depend() and the variables say */
+static char *rc_dump(const char *name, const char *path, int *ok)
+{
+    int pfd[2]; *ok = 0;
+    if (pipe2(pfd, O_CLOEXEC) < 0) return 0;
+    pid_t p = fork();
+    if (p < 0) { close(pfd[0]); close(pfd[1]); return 0; }
+    if (!p) {
+        sigset_t m; sigemptyset(&m); sigprocmask(SIG_SETMASK, &m, 0);
+        int nul = open("/dev/null", O_RDWR);
+        dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
+        dup2(pfd[1], 9);
+        char *av[] = { (char *)SH, "-c", (char *)RC_PRELUDE, "winchester-rc", (char *)name, (char *)path, "__wch_parse", (char *)R, 0 };
+        execve(SH, av, environ);
+        _exit(127);
+    }
+    close(pfd[1]);
+    struct w_buf b = {0}; char t[4096]; long long end = mono() + 5000;
+    for (;;) {
+        struct pollfd pf = { pfd[0], POLLIN, 0 };
+        long long left = end - mono();
+        if (left <= 0) { kill(p, SIGKILL); break; }
+        int r = poll(&pf, 1, (int)left);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { kill(p, SIGKILL); break; }
+        ssize_t n = read(pfd[0], t, sizeof t);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        bput(&b, t, n);
+    }
+    close(pfd[0]);
+    int st;
+    while (waitpid(p, &st, 0) < 0 && errno == EINTR) ;
+    *ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    if (!b.p) b.p = w_xstrdup("");
+    return b.p;
+}
+
+static int parse_openrc(struct svc *s, struct w_def *d, char **why)
+{
+    char *text = readfile(d->path);
+    if (!text) { *why = w_fmt("%s: %s", d->path, strerror(errno)); return -1; }
+    int ok; char *dump = rc_dump(s->name, d->path, &ok);
+    if (!dump || !ok) { *why = w_fmt("%s: the script fails under %s", d->path, SH); free(text); free(dump); return -1; }
+    char *command = 0, *background = 0, *supervisor = 0, *respawn_delay = 0, *respawn_max = 0, *respawn_period = 0;
+    for (char *r = dump, *e; *r; r = e + 1) {
+        e = strchr(r, '\036');
+        if (!e) break;
+        *e = 0;
+        char *sp = strchr(r, ' ');
+        if (!sp) continue;
+        *sp = 0; char *v = sp + 1;
+        if (!strcmp(r, "var")) {
+            char *eq = strchr(v, '='); if (!eq) continue;
+            *eq = 0; char *k = v; v = eq + 1;
+            if (!*v) continue;
+            if (!strcmp(k, "command")) command = v;
+            else if (!strcmp(k, "command_background")) background = v;
+            else if (!strcmp(k, "supervisor")) supervisor = v;
+            else if (!strcmp(k, "pidfile")) setstr(&d->pidfile, v);
+            else if (!strcmp(k, "command_user")) {
+                char *c = strchr(v, ':');
+                if (c) { *c = 0; setstr(&d->group, c + 1); }
+                setstr(&d->user, v);
+            }
+            else if (!strcmp(k, "directory")) setstr(&d->workdir, v);
+            else if (!strcmp(k, "output_log")) setstr(&d->logfile, v);
+            else if (!strcmp(k, "description")) setstr(&d->desc, v);
+            else if (!strcmp(k, "stopsig")) d->killsig = parse_signal(v, SIGTERM);
+            else if (!strcmp(k, "respawn_delay")) respawn_delay = v;
+            else if (!strcmp(k, "respawn_max")) respawn_max = v;
+            else if (!strcmp(k, "respawn_period")) respawn_period = v;
+            else if (!strcmp(k, "retry")) { long t = parse_span(v, 1000); if (t) d->stop_ms = t; }
+            continue;
+        }
+        if (!strcmp(v, "*")) continue;   /* "after *": everything; ordering against the whole world is not kept */
+        if (!strcmp(r, "need")) { sv_uadd(&d->need, v); sv_uadd(&d->after, v); }
+        else if (!strcmp(r, "use")) { sv_uadd(&d->use, v); sv_uadd(&d->after, v); }
+        else if (!strcmp(r, "want")) { sv_uadd(&d->want, v); sv_uadd(&d->after, v); }
+        else if (!strcmp(r, "after")) sv_uadd(&d->after, v);
+        else if (!strcmp(r, "before")) sv_uadd(&d->before, v);
+        else if (!strcmp(r, "provide")) sv_uadd(&d->provide, v);
+    }
+    int custom_start = has_fn(text, "start"), custom_stop = has_fn(text, "stop");
+    if (has_fn(text, "start_pre")) cv_add(&d->pre, "start_pre", CF_RCFN | CF_ROOT);
+    if (custom_start) { d->kind = K_SCRIPTED; cv_add(&d->start, "start", CF_RCFN | CF_ROOT); }
+    else if (!command) d->kind = K_SCRIPTED;   /* nothing to run: a virtual service, up once start_pre says so */
+    else {
+        d->kind = (supervisor && !strcmp(supervisor, "supervise-daemon")) || w_yes(background) ? K_PROCESS : K_FORKING;
+        cv_add(&d->start, "__wch_main", CF_RCFN);
+    }
+    if (has_fn(text, "start_post")) cv_add(&d->post, "start_post", CF_RCFN | CF_ROOT);
+    if (has_fn(text, "stop_pre")) cv_add(&d->stop, "stop_pre", CF_RCFN | CF_ROOT);
+    if (custom_stop) cv_add(&d->stop, "stop", CF_RCFN | CF_ROOT);
+    if (has_fn(text, "stop_post")) cv_add(&d->finish, "stop_post", CF_RCFN | CF_ROOT);
+    if (supervisor && !strcmp(supervisor, "supervise-daemon")) {
+        d->restart = RS_ALWAYS;
+        d->restart_ms = respawn_delay ? parse_span(respawn_delay, 1000) : 0;
+        if (respawn_max) { d->limit_n = atoi(respawn_max); d->limit_ms = respawn_period ? parse_span(respawn_period, 1000) : 0; }
+        if (d->limit_n && !d->limit_ms) d->limit_ms = 24 * 3600 * 1000L;
+    }
+    free(text); free(dump);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- runit */
+
+static int parse_runit(struct svc *s, struct w_def *d, char **why)
+{
+    char *dir = rp("/etc/sv/%s", s->name);
+    if (!isexec(d->path)) { *why = w_fmt("%s is not executable", d->path); free(dir); return -1; }
+    d->dir = dir; d->kind = K_PROCESS; d->restart = RS_ALWAYS; d->limit_n = 0; d->killgroup = 0;
+    d->workdir = w_xstrdup(dir);
+    cv_add(&d->start, d->path, CF_EXEC);
+    char *p = w_fmt("%s/finish", dir);
+    if (isexec(p)) cv_add(&d->finish, p, CF_EXEC);
+    free(p);
+    p = w_fmt("%s/log/run", dir);
+    if (isexec(p)) d->logrun = p; else free(p);
+    p = w_fmt("%s/down", dir);
+    d->down = isreg(p) || isdir(p) ? 1 : 0;
+    free(p);
+    p = w_fmt("%s/description", dir);   /* not runit's, but handy */
+    char *t = readfile(p); free(p);
+    if (t) { d->desc = w_xstrdup(w_trim(t)); free(t); }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- dinit */
+
+static int parse_dinit(struct svc *s, struct w_def *d, char **why)
+{
+    char *text = readfile(d->path);
+    if (!text) { *why = w_fmt("%s: %s", d->path, strerror(errno)); return -1; }
+    char *dir = w_xstrdup(d->path); char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
+    struct w_buf command = {0}, stopcmd = {0};
+    int lineno = 0, err = 0;
+    d->kind = K_PROCESS; d->restart = RS_NO; d->restart_ms = 200; d->limit_n = 3; d->limit_ms = 10000;
+    char *save = 0;
+    for (char *l = strtok_r(text, "\n", &save); l; l = strtok_r(0, "\n", &save)) {
+        lineno++;
+        char *x = w_trim(l);
+        if (!*x || *x == '#') continue;
+        char *sep = x + strcspn(x, "=:");
+        if (!*sep) { *why = w_fmt("%s:%d: expected 'setting = value'", d->path, lineno); err = 1; break; }
+        int append = sep > x && sep[-1] == '+' && *sep == '=';
+        char sc = *sep; *sep = 0;
+        if (append) sep[-1] = 0;
+        char *k = w_trim(x), *v = w_trim(sep + 1);
+        (void)sc;
+        if (!strcmp(k, "type")) {
+            if (!strcmp(v, "process")) d->kind = K_PROCESS;
+            else if (!strcmp(v, "bgprocess")) d->kind = K_FORKING;
+            else if (!strcmp(v, "scripted")) d->kind = K_SCRIPTED;
+            else if (!strcmp(v, "internal") || !strcmp(v, "triggered")) d->kind = K_INTERNAL;
+            else { *why = w_fmt("%s:%d: unknown type '%s'", d->path, lineno, v); err = 1; break; }
+        }
+        else if (!strcmp(k, "command")) { if (!append) command.n = 0; else bput(&command, " ", 1); bput(&command, v, strlen(v)); }
+        else if (!strcmp(k, "stop-command")) { if (!append) stopcmd.n = 0; else bput(&stopcmd, " ", 1); bput(&stopcmd, v, strlen(v)); }
+        else if (!strcmp(k, "depends-on") || !strcmp(k, "depends-ms")) { sv_uadd(&d->need, v); sv_uadd(&d->after, v); }
+        else if (!strcmp(k, "waits-for")) { sv_uadd(&d->want, v); sv_uadd(&d->after, v); }
+        else if (!strcmp(k, "depends-on.d") || !strcmp(k, "waits-for.d") || !strcmp(k, "depends-ms.d")) {
+            char *dd = *v == '/' ? w_xstrdup(v) : w_fmt("%s/%s", dir, v);
+            strv l2 = {0}; listdir(dd, &l2);
+            for (int i = 0; i < l2.n; i++) {
+                if (k[0] == 'w') sv_uadd(&d->want, l2.v[i]); else sv_uadd(&d->need, l2.v[i]);
+                sv_uadd(&d->after, l2.v[i]);
+            }
+            sv_free(&l2); free(dd);
+        }
+        else if (!strcmp(k, "after")) sv_uadd(&d->after, v);
+        else if (!strcmp(k, "before")) sv_uadd(&d->before, v);
+        else if (!strcmp(k, "restart")) d->restart = w_yes(v) ? RS_ALWAYS : !strcmp(v, "on-failure") ? RS_FAIL : RS_NO;
+        else if (!strcmp(k, "smooth-recovery")) { if (w_yes(v)) d->restart = RS_ALWAYS; }
+        else if (!strcmp(k, "restart-delay")) d->restart_ms = parse_span(v, 1000);
+        else if (!strcmp(k, "restart-limit-interval")) d->limit_ms = parse_span(v, 1000);
+        else if (!strcmp(k, "restart-limit-count")) d->limit_n = atoi(v);
+        else if (!strcmp(k, "stop-timeout")) d->stop_ms = parse_span(v, 1000);
+        else if (!strcmp(k, "start-timeout")) d->start_ms = parse_span(v, 1000);
+        else if (!strcmp(k, "logfile")) setstr(&d->logfile, v);
+        else if (!strcmp(k, "pid-file")) setstr(&d->pidfile, v);
+        else if (!strcmp(k, "working-dir")) setstr(&d->workdir, v);
+        else if (!strcmp(k, "run-as")) {
+            char *c = strchr(v, ':');
+            if (c) { *c = 0; setstr(&d->group, c + 1); }
+            setstr(&d->user, v);
+        }
+        else if (!strcmp(k, "env-file")) sv_add(&d->envfile, *v == '/' ? v : w_fmt("%s/%s", dir, v));
+        else if (!strcmp(k, "term-signal") || !strcmp(k, "termsignal")) d->killsig = parse_signal(v, SIGTERM);
+        else if (!strcmp(k, "load-options")) { if (strstr(v, "sub-vars")) d->remain |= 0x100; }
+        else if (!strcmp(k, "options")) { if (strstr(v, "runs-on-console") || strstr(v, "starts-on-console")) { d->console = 1; setstr(&d->tty, "/dev/console"); } }
+        else if (!strcmp(k, "description")) setstr(&d->desc, v);
+        /* socket-listen, chain-to, inittab-id, ready-notification and the rest: not kept */
+    }
+    if (!err) {
+        int fl = (d->remain & 0x100) ? 0 : CF_NOENV;
+        d->remain &= ~0x100;
+        if (command.p && command.n) cv_add(&d->start, command.p, fl);
+        if (stopcmd.p && stopcmd.n) cv_add(&d->stop, stopcmd.p, fl);
+        if (d->kind != K_INTERNAL && d->kind != K_SCRIPTED && !d->start.n) { *why = w_fmt("%s: no command", d->path); err = 1; }
+        if (d->kind == K_SCRIPTED) d->remain = 1;
+    }
+    free(command.p); free(stopcmd.p); free(dir); free(text);
+    return err ? -1 : 0;
+}
+
+/* ---------------------------------------------------------------- systemd */
+
+static char *sd_unescape(const char *s)   /* %I: \x2d back to '-', '-' to '/' */
+{
+    struct w_buf b = {0};
+    for (; *s; s++) {
+        if (s[0] == '\\' && s[1] == 'x' && s[2] && s[3]) {
+            char h[3] = { s[2], s[3], 0 }; char c = (char)strtol(h, 0, 16);
+            bput(&b, &c, 1); s += 3;
+        } else bput(&b, *s == '-' ? "/" : s, 1);
+    }
+    if (!b.p) b.p = w_xstrdup("");
+    return b.p;
+}
+static char *sd_spec(struct svc *s, const char *v)   /* %n %N %p %i %I %t %% */
+{
+    struct w_buf b = {0};
+    const char *at = strchr(s->name, '@');
+    for (; *v; v++) {
+        if (*v != '%' || !v[1]) { bput(&b, v, 1); continue; }
+        v++;
+        char *t = 0;
+        switch (*v) {
+        case '%': bput(&b, "%", 1); break;
+        case 'n': t = w_fmt("%s.service", s->name); break;
+        case 'N': t = w_xstrdup(s->name); break;
+        case 'p': t = at ? w_xstrndup(s->name, at - s->name) : w_xstrdup(s->name); break;
+        case 'i': t = w_xstrdup(at ? at + 1 : ""); break;
+        case 'I': t = sd_unescape(at ? at + 1 : ""); break;
+        case 't': t = rp("/run"); break;
+        case 'H': { char h[256] = ""; gethostname(h, sizeof h - 1); t = w_xstrdup(h); break; }
+        default: bput(&b, "%", 1); bput(&b, v, 1);
+        }
+        if (t) { bput(&b, t, strlen(t)); free(t); }
+    }
+    if (!b.p) b.p = w_xstrdup("");
+    return b.p;
+}
+
+static int sd_exec(cmdv *l, const char *v)   /* one Exec*= line; empty resets */
+{
+    if (!*v) { cv_free(l); return 0; }
+    int fl = 0;
+    for (;; v++) {
+        if (*v == '-') fl |= CF_IGN;
+        else if (*v == '+' || *v == '!') fl |= CF_ROOT;
+        else if (*v == ':') fl |= CF_NOENV;
+        else if (*v == '@') fl |= CF_ARGV0;
+        else break;
+    }
+    cv_add(l, v, fl);
+    return 0;
+}
+
+static int sd_file(struct svc *s, struct w_def *d, const char *path, char **why, int *have_type, char **type)
+{
+    char *text = readfile(path);
+    if (!text) { *why = w_fmt("%s: %s", path, strerror(errno)); return -1; }
+    /* join continuation lines */
+    for (char *p = text; *p; p++) if (p[0] == '\\' && p[1] == '\n') { p[0] = ' '; p[1] = ' '; }
+    char sect[64] = "";
+    char *save = 0;
+    for (char *l = strtok_r(text, "\n", &save); l; l = strtok_r(0, "\n", &save)) {
+        char *x = w_trim(l);
+        if (!*x || *x == '#' || *x == ';') continue;
+        if (*x == '[') { char *e = strchr(x, ']'); if (e) { *e = 0; snprintf(sect, sizeof sect, "%s", x + 1); } continue; }
+        char *eq = strchr(x, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = w_trim(x), *raw = w_trim(eq + 1);
+        char *v = sd_spec(s, raw);
+        if (!strcmp(sect, "Unit")) {
+            if (!strcmp(k, "Description")) setstr(&d->desc, v);
+            else if (!strcmp(k, "Requires") || !strcmp(k, "Requisite") || !strcmp(k, "BindsTo")) sv_words(&d->need, v);
+            else if (!strcmp(k, "Wants")) sv_words(&d->want, v);
+            else if (!strcmp(k, "After")) sv_words(&d->after, v);
+            else if (!strcmp(k, "Before")) sv_words(&d->before, v);
+        } else if (!strcmp(sect, "Service")) {
+            if (!strcmp(k, "Type")) { *have_type = 1; setstr(type, v); }
+            else if (!strcmp(k, "ExecStartPre")) sd_exec(&d->pre, v);
+            else if (!strcmp(k, "ExecStart")) sd_exec(&d->start, v);
+            else if (!strcmp(k, "ExecStartPost")) sd_exec(&d->post, v);
+            else if (!strcmp(k, "ExecStop")) sd_exec(&d->stop, v);
+            else if (!strcmp(k, "ExecStopPost")) sd_exec(&d->finish, v);
+            else if (!strcmp(k, "PIDFile")) setstr(&d->pidfile, *v ? v : 0);
+            else if (!strcmp(k, "User")) setstr(&d->user, *v ? v : 0);
+            else if (!strcmp(k, "Group")) setstr(&d->group, *v ? v : 0);
+            else if (!strcmp(k, "WorkingDirectory")) {
+                d->workdir_opt = *v == '-';
+                setstr(&d->workdir, *v ? v + (*v == '-') : 0);
+            }
+            else if (!strcmp(k, "Environment")) {
+                if (!*v) sv_free(&d->env);
+                strv t = {0}; split_cmd(v, 0, &t);
+                for (int i = 0; i < t.n; i++) if (strchr(t.v[i], '=')) env_set(&d->env, t.v[i]);
+                sv_free(&t);
+            }
+            else if (!strcmp(k, "EnvironmentFile")) { if (!*v) sv_free(&d->envfile); else sv_add(&d->envfile, v); }
+            else if (!strcmp(k, "Restart")) {
+                d->restart = !strcmp(v, "always") ? RS_ALWAYS : !strcmp(v, "on-failure") ? RS_FAIL :
+                             !strcmp(v, "on-abnormal") || !strcmp(v, "on-abort") || !strcmp(v, "on-watchdog") ? RS_ABNORMAL :
+                             !strcmp(v, "on-success") ? RS_SUCCESS : RS_NO;
+            }
+            else if (!strcmp(k, "RestartSec")) d->restart_ms = parse_span(v, 1000);
+            else if (!strcmp(k, "TimeoutStopSec")) d->stop_ms = parse_span(v, 1000);
+            else if (!strcmp(k, "TimeoutStartSec")) d->start_ms = parse_span(v, 1000);
+            else if (!strcmp(k, "TimeoutSec")) d->stop_ms = d->start_ms = parse_span(v, 1000);
+            else if (!strcmp(k, "KillSignal")) d->killsig = parse_signal(v, SIGTERM);
+            else if (!strcmp(k, "KillMode")) d->killgroup = strcmp(v, "process") && strcmp(v, "none");
+            else if (!strcmp(k, "RemainAfterExit")) d->remain = w_yes(v);
+            else if (!strcmp(k, "StandardOutput") || !strcmp(k, "StandardError")) {
+                if (!strncmp(v, "file:", 5) || !strncmp(v, "append:", 7)) setstr(&d->logfile, strchr(v, ':') + 1);
+                else if (!strcmp(v, "tty") && !d->tty) { d->console = 1; setstr(&d->tty, "/dev/console"); }
+            }
+            else if (!strcmp(k, "StandardInput")) { if (!strncmp(v, "tty", 3)) { d->console = 1; if (!d->tty) setstr(&d->tty, "/dev/console"); } }
+            else if (!strcmp(k, "TTYPath")) setstr(&d->tty, v);
+        }
+        free(v);
+    }
+    free(text);
+    return 0;
+}
+
+static int parse_systemd(struct svc *s, struct w_def *d, char **why)
+{
+    int have_type = 0; char *type = 0;
+    d->restart = RS_NO; d->stop_ms = 90000;
+    if (sd_file(s, d, d->path, why, &have_type, &type)) return -1;
+    /* drop-ins: <unit>.d/NAME.conf in every unit directory, by file name */
+    const char *base = strrchr(d->path, '/') + 1;
+    strv conf = {0}, paths = {0};
+    for (int i = 0; sd_dirs[i]; i++) {
+        char *dd = rp("%s/%s.d", sd_dirs[i], base); strv l = {0};
+        listdir(dd, &l);
+        if (strchr(s->name, '@') && strcmp(base, s->name)) {   /* an instance also reads the template's drop-ins */
+            char *d2 = rp("%s/%s.service.d", sd_dirs[i], s->name); listdir(d2, &l);
+            free(d2);
+        }
+        for (int j = 0; j < l.n; j++) {
+            size_t n = strlen(l.v[j]);
+            if (n < 6 || strcmp(l.v[j] + n - 5, ".conf") || sv_has(&conf, l.v[j])) continue;
+            sv_add(&conf, l.v[j]);
+            char *p = w_fmt("%s/%s", dd, l.v[j]);
+            if (!isreg(p)) { free(p); p = rp("%s/%s.service.d/%s", sd_dirs[i], s->name, l.v[j]); }
+            sv_add(&paths, p); free(p);
+        }
+        sv_free(&l); free(dd);
+    }
+    /* sort drop-ins by name, keeping their paths alongside */
+    for (int i = 1; i < conf.n; i++)
+        for (int j = i; j > 0 && strcmp(conf.v[j - 1], conf.v[j]) > 0; j--) {
+            char *t = conf.v[j]; conf.v[j] = conf.v[j - 1]; conf.v[j - 1] = t;
+            t = paths.v[j]; paths.v[j] = paths.v[j - 1]; paths.v[j - 1] = t;
+        }
+    for (int i = 0; i < paths.n; i++) if (sd_file(s, d, paths.v[i], why, &have_type, &type)) { sv_free(&conf); sv_free(&paths); free(type); return -1; }
+    sv_free(&conf); sv_free(&paths);
+    const char *t = have_type && type ? type : (d->start.n ? "simple" : "oneshot");
+    if (!strcmp(t, "simple") || !strcmp(t, "exec") || !strcmp(t, "notify") || !strcmp(t, "notify-reload") || !strcmp(t, "dbus") || !strcmp(t, "idle")) d->kind = K_PROCESS;
+    else if (!strcmp(t, "forking")) d->kind = K_FORKING;
+    else if (!strcmp(t, "oneshot")) { d->kind = K_ONESHOT; if (!have_type || !d->start_ms) d->start_ms = 0; }
+    else { *why = w_fmt("%s: unknown Type=%s", d->path, t); free(type); return -1; }
+    free(type);
+    if (d->kind != K_ONESHOT && d->start.n != 1) { *why = w_fmt("%s: needs exactly one ExecStart= for Type=%s", d->path, kindname[d->kind]); return -1; }
+    /* drop names of units that are not services, keep .service names bare */
+    strv *ls[] = { &d->need, &d->want, &d->after, &d->before, 0 };
+    for (int i = 0; ls[i]; i++) {
+        strv n = {0};
+        for (int j = 0; j < ls[i]->n; j++) {
+            if (is_unit_other(ls[i]->v[j])) continue;
+            char *b = strip_service(ls[i]->v[j]); sv_uadd(&n, b); free(b);
+        }
+        sv_free(ls[i]); *ls[i] = n;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- loading */
+
+static struct svc *find(const char *name)
+{
+    for (int i = 0; i < nS; i++) if (!strcmp(S[i]->name, name)) return S[i];
+    return 0;
+}
+static struct svc *resolve(const char *name)   /* a loaded service by name or by what it provides */
+{
+    char *n = strip_service(name);
+    struct svc *s = find(n);
+    if (!s) for (int i = 0; i < nS && !s; i++) if (sv_has(&S[i]->d.provide, n)) s = S[i];
+    free(n);
+    return s;
+}
+static int active(struct svc *s) { return s->state != S_STOPPED && s->state != S_FAILED; }
+static int up(struct svc *s) { return s->state == S_RUNNING || s->state == S_DONE; }
+
+static int parse_into(struct svc *s, struct w_def *d, char **why)
+{
+    char *path = 0;
+    def_init(d);
+    int f = discover(s->name, &path);
+    if (f < 0) { *why = w_fmt("%s: no such service", s->name); return -1; }
+    d->w_fmt = f; d->path = path; d->mtime = mtimeof(path);
+    switch (f) {
+    case F_OPENRC: return parse_openrc(s, d, why);
+    case F_RUNIT: return parse_runit(s, d, why);
+    case F_DINIT: return parse_dinit(s, d, why);
+    default: return parse_systemd(s, d, why);
+    }
+}
+
+static struct svc *load(const char *name0, char **why)
+{
+    char *name = strip_service(name0);
+    *why = 0;
+    if (!validname(name)) { *why = w_fmt("%s: not a service name", name0); free(name); return 0; }
+    struct svc *s = find(name);
+    if (s && (s->d.w_fmt == F_BUILTIN || active(s) || (mtimeof(s->d.path) == s->d.mtime && s->d.mtime))) { free(name); return s; }
+    struct svc tmp = {0}; tmp.name = name;
+    struct w_def d;
+    if (parse_into(&tmp, &d, why)) { def_free(&d); free(name); return s; }
+    if (s) { def_free(&s->d); s->d = d; free(name); return s; }
+    s = w_xcalloc(sizeof *s); s->name = name; s->d = d; s->lfd[0] = s->lfd[1] = -1;
+    S = w_xrealloc(S, (nS + 1) * sizeof *S); S[nS++] = s;
+    return s;
+}
+
+static int enabled(const char *name)
+{
+    char *p = rp("/etc/winchester/enabled/%s", name); struct stat st;
+    int r = lstat(p, &st) == 0;
+    free(p);
+    return r;
+}
+
+/* ---------------------------------------------------------------- running things */
+
+/* find and set the groups of a user: /etc/group's member lists */
+static int user_groups(const char *user, gid_t base, gid_t *out, int max)
+{
+    int n = 0; out[n++] = base;
+    char *t = readfile("/etc/group");
+    if (!t) return n;
+    for (char *l = strtok(t, "\n"); l && n < max; l = strtok(0, "\n")) {
+        char *f[4] = {0}; int i = 0;
+        for (char *p = l; i < 4; i++) { f[i] = p; p = strchr(p, ':'); if (!p) break; *p++ = 0; }
+        if (i < 3 || !f[3]) continue;
+        for (char *m = f[3]; *m; ) {
+            char *c = strchr(m, ','); size_t ml = c ? (size_t)(c - m) : strlen(m);
+            if (ml == strlen(user) && !strncmp(m, user, ml)) { gid_t g = (gid_t)atoi(f[2]); if (g != base) out[n++] = g; break; }
+            if (!c) break;
+            m = c + 1;
+        }
+    }
+    free(t);
+    return n;
+}
+
+static int become(const char *user, const char *group, strv *env)
+{
+    uid_t uid; gid_t gid; const char *home = "/", *shell = "/bin/sh", *uname = user;
+    struct passwd *pw = getpwnam(user);
+    if (pw) { uid = pw->pw_uid; gid = pw->pw_gid; home = pw->pw_dir; shell = pw->pw_shell; uname = pw->pw_name; }
+    else if (*user >= '0' && *user <= '9') { uid = atoi(user); gid = uid; }
+    else { errno = ENOENT; return -1; }
+    if (group) {
+        struct group *gr = getgrnam(group);
+        if (gr) gid = gr->gr_gid;
+        else if (*group >= '0' && *group <= '9') gid = atoi(group);
+        else { errno = ENOENT; return -1; }
+    }
+    if (env) {
+        char *t;
+        t = w_fmt("HOME=%s", home); env_set(env, t); free(t);
+        t = w_fmt("USER=%s", uname); env_set(env, t); free(t);
+        t = w_fmt("LOGNAME=%s", uname); env_set(env, t); free(t);
+        t = w_fmt("SHELL=%s", shell && *shell ? shell : "/bin/sh"); env_set(env, t); free(t);
+    }
+    if ((uid_t)getuid() == uid && getgid() == gid && geteuid() == uid) return 0;
+    gid_t gl[64]; int ng = user_groups(uname, gid, gl, 64);
+    if (setgroups(ng, gl) < 0 && errno != EPERM) return -1;
+    if (setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0) return -1;
+    return 0;
+}
+
+static void build_env(struct svc *s, strv *e, int *bad)
+{
+    *bad = 0;
+    for (char **p = environ; p && *p; p++) {
+        if (!strncmp(*p, "WINCHESTER_", 11) && strncmp(*p, "WINCHESTER_SOCK=", 16)) continue;
+        sv_add(e, *p);
+    }
+    if (!env_get(e, "PATH")) env_set(e, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    for (int i = 0; i < s->d.envfile.n; i++) {
+        const char *f = s->d.envfile.v[i]; int opt = *f == '-';
+        if (env_file(e, f + opt) < 0 && !opt) { *bad = 1; svclog(s, "environment file %s: %s", f, strerror(errno)); }
+    }
+    for (int i = 0; i < s->d.env.n; i++) env_set(e, s->d.env.v[i]);
+    if (s->pid) { char *t = w_fmt("MAINPID=%d", (int)s->pid); env_set(e, t); free(t); }
+}
+
+#define ROLE_AUX 0
+#define ROLE_MAIN 1
+#define ROLE_LOG 2
+
+/* fork and exec one command of a service. returns the pid, or -1 when it could not even be run */
+static pid_t spawn_cmd(struct svc *s, struct w_cmd *c, int role, char **extra)
+{
+    strv env = {0}, argv = {0}; int bad;
+    build_env(s, &env, &bad);
+    if (bad) { sv_free(&env); return -1; }
+    if (c->fl & CF_RCFN) {
+        sv_add(&argv, SH); sv_add(&argv, "-c"); sv_add(&argv, RC_PRELUDE); sv_add(&argv, "winchester-rc");
+        sv_add(&argv, s->name); sv_add(&argv, s->d.path); sv_add(&argv, c->line); sv_add(&argv, R);
+    } else if (c->fl & CF_EXEC) {
+        sv_add(&argv, c->line);
+        for (int i = 0; extra && extra[i]; i++) sv_add(&argv, extra[i]);
+    } else {
+        split_cmd(c->line, (c->fl & CF_NOENV) ? 0 : &env, &argv);
+        if (!argv.n) { svclog(s, "empty command"); sv_free(&env); return -1; }
+    }
+    const char *file = argv.v[0]; char **av = argv.v;
+    if ((c->fl & CF_ARGV0) && argv.n > 1) av = argv.v + 1;
+    int out = -1, in = -1;
+    if (role == ROLE_LOG) { in = s->lfd[0]; out = openlog_fd(s); }
+    else {
+        out = openlog_fd(s);
+        if (role == ROLE_MAIN && s->lfd[1] >= 0) in = -2;   /* runit: stdout into log/run */
+    }
+    int ep[2];
+    if (pipe2(ep, O_CLOEXEC) < 0) { close(out); sv_free(&env); sv_free(&argv); return -1; }
+    pid_t p = fork();
+    if (p < 0) { close(ep[0]); close(ep[1]); close(out); sv_free(&env); sv_free(&argv); return -1; }
+    if (!p) {
+        sigset_t m; sigemptyset(&m);
+        for (int i = 1; i < 65; i++) { if (i == SIGKILL || i == SIGSTOP) continue; signal(i, SIG_DFL); }
+        sigprocmask(SIG_SETMASK, &m, 0);
+        setsid();
+        int e = 0;
+        if (s->d.console && role != ROLE_LOG) {
+            int t = open(s->d.tty ? s->d.tty : "/dev/console", O_RDWR);
+            if (t >= 0) { ioctl(t, TIOCSCTTY, 0); dup2(t, 0); dup2(t, 1); dup2(t, 2); if (t > 2) close(t); }
+            else e = errno;
+        } else {
+            int nul = open("/dev/null", O_RDWR);
+            dup2(in >= 0 ? in : nul, 0);
+            dup2(in == -2 ? s->lfd[1] : out, 1);
+            dup2(out, 2);
+            if (nul > 2) close(nul);
+        }
+        if (!e && s->d.workdir) {
+            const char *w = s->d.workdir;
+            if (!strcmp(w, "~")) w = env_get(&env, "HOME") ? env_get(&env, "HOME") : "/";
+            if (chdir(w) < 0 && !s->d.workdir_opt) e = errno;
+        } else if (!e) chdir("/");
+        if (!e && s->d.user && !(c->fl & CF_ROOT) && become(s->d.user, s->d.group, &env) < 0) e = errno ? errno : EPERM;
+        else if (!e && !s->d.user && s->d.group && !(c->fl & CF_ROOT)) {
+            struct group *gr = getgrnam(s->d.group);
+            if (!gr || setresgid(gr->gr_gid, gr->gr_gid, gr->gr_gid) < 0) e = gr ? errno : ENOENT;
+        }
+        if (!e) {
+            environ = env.v;
+            execvp(file, av);
+            e = errno;
+        }
+        write(ep[1], &e, sizeof e);
+        _exit(127);
+    }
+    close(ep[1]); close(out);
+    int e = 0; ssize_t r;
+    while ((r = read(ep[0], &e, sizeof e)) < 0 && errno == EINTR) ;
+    close(ep[0]);
+    if (r == (ssize_t)sizeof e) {
+        int st; while (waitpid(p, &st, 0) < 0 && errno == EINTR) ;
+        svclog(s, "cannot run %s: %s", c->line, strerror(e));
+        sv_free(&env); sv_free(&argv);
+        errno = e;
+        return -1;
+    }
+    sv_free(&env); sv_free(&argv);
+    return p;
+}
+
+static void spawn_log(struct svc *s)
+{
+    if (!s->d.logrun || s->lpid) return;
+    if (s->lfd[0] < 0 && pipe2(s->lfd, O_CLOEXEC) < 0) return;
+    char *old = s->d.workdir; char *ld = w_fmt("%s/log", s->d.dir);
+    s->d.workdir = ld;
+    struct w_cmd c = { s->d.logrun, CF_EXEC };
+    pid_t p = spawn_cmd(s, &c, ROLE_LOG, 0);
+    s->d.workdir = old; free(ld);
+    if (p > 0) s->lpid = p;
+}
+static void stop_log(struct svc *s)
+{
+    if (s->lfd[1] >= 0) { close(s->lfd[1]); s->lfd[1] = -1; }
+    if (s->lfd[0] >= 0) { close(s->lfd[0]); s->lfd[0] = -1; }
+    if (s->lpid > 0) { kill(s->lpid, SIGTERM); kill(s->lpid, SIGCONT); }
+}
+
+static int parent_of(pid_t p)
+{
+    char *f = w_fmt("/proc/%d/stat", (int)p), *t = readfile(f); free(f);
+    if (!t) return -1;
+    char *e = strrchr(t, ')'); int pp = -1;
+    if (e && e[1] == ' ' && e[2] && e[3] == ' ') pp = atoi(e + 4);
+    free(t);
+    return pp;
+}
+static pid_t read_pidfile(const char *path)
+{
+    char *t = readfile(path);
+    if (!t) return 0;
+    pid_t p = (pid_t)atoi(w_trim(t)); free(t);
+    return p > 1 ? p : 0;
+}
+static int claimed(pid_t p)
+{
+    for (int i = 0; i < nS; i++) if (S[i]->pid == p || S[i]->apid == p || S[i]->lpid == p) return 1;
+    return 0;
+}
+static pid_t guess_child(void)   /* a forked daemon with no pid file: the newest orphan handed to us */
+{
+    DIR *d = opendir("/proc"); struct dirent *e; pid_t best = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        pid_t p = atoi(e->d_name);
+        if (p == mypid || claimed(p)) continue;
+        if (parent_of(p) == mypid && p > best) best = p;
+    }
+    closedir(d);
+    return best;
+}
+
+static void sig_main(struct svc *s, int sig)
+{
+    if (s->pid <= 1 || s->pid == mypid) return;
+    if (s->d.killgroup && s->pgid > 1 && s->pgid != mypgid) killpg(s->pgid, sig); else kill(s->pid, sig);
+    if (sig != SIGKILL && sig != SIGCONT) {
+        if (s->d.killgroup && s->pgid > 1 && s->pgid != mypgid) killpg(s->pgid, SIGCONT); else kill(s->pid, SIGCONT);
+    }
+}
+static void kill_aux(struct svc *s)
+{
+    if (s->apid > 1) { killpg(s->apid, SIGKILL); kill(s->apid, SIGKILL); }
+    s->apid = 0;   /* its exit is reaped as nobody's */
+}
+
+/* ---------------------------------------------------------------- the state machine */
+
+static void w_step(struct svc *s);
+static void stop_step(struct svc *s);
+static void finish_step(struct svc *s);
+static int dirty;
+
+static void describe(int st, char *out, size_t cap)
+{
+    if (WIFEXITED(st)) snprintf(out, cap, "exited with status %d", WEXITSTATUS(st));
+    else if (WIFSIGNALED(st)) snprintf(out, cap, "killed by signal %d", WTERMSIG(st));
+    else snprintf(out, cap, "ended (%#x)", st);
+}
+
+static void decide_restart(struct svc *s, int st)
+{
+    int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0, sig = WIFSIGNALED(st), r = 0;
+    if (s->want && !shutting) switch (s->d.restart) {
+        case RS_ALWAYS: r = 1; break;
+        case RS_FAIL: r = !ok; break;
+        case RS_ABNORMAL: r = sig; break;
+        case RS_SUCCESS: r = ok; break;
+    }
+    if (r && s->d.limit_n > 0) {
+        int n = 0;
+        for (int i = 0; i < s->nhist; i++) if (!s->d.limit_ms || w_now - s->hist[i] < s->d.limit_ms) n++;
+        if (n >= s->d.limit_n && n >= 1) {
+            r = 0; free(s->err); s->err = w_fmt("restarting too fast (%d times in %lds)", n, s->d.limit_ms / 1000);
+            svclog(s, "%s, giving up", s->err);
+            s->state = S_FAILED; s->want = 0; s->queued = 0; dirty = 1;
+            return;
+        }
+    }
+    if (r) {
+        if (s->nhist == (int)(sizeof s->hist / sizeof *s->hist)) { memmove(s->hist, s->hist + 1, sizeof s->hist - sizeof *s->hist); s->nhist--; }
+        s->hist[s->nhist++] = w_now;
+        long delay = s->d.restart_ms;
+        if (s->d.w_fmt == F_RUNIT) delay = w_now - s->since < 1000 ? 1000 : 0;
+        s->state = S_WAITING; s->next_try = w_now + delay; s->restarts++;
+        svclog(s, "restarting in %ldms", delay);
+    } else {
+        s->state = ok && !s->err ? S_STOPPED : S_FAILED;
+        if (s->state == S_FAILED && !s->err) { char t[64]; describe(st, t, sizeof t); s->err = w_xstrdup(t); }
+        s->queued = 0;
+    }
+    dirty = 1;
+}
+
+static void stopped_now(struct svc *s)
+{
+    s->phase = P_NONE; s->deadline = 0; s->pid = 0; s->foreign = 0;
+    if (s->crash) { s->crash = 0; decide_restart(s, s->laststatus); }
+    else { s->state = S_STOPPED; svclog(s, "stopped"); }
+    if (s->state != S_WAITING) stop_log(s);
+    dirty = 1;
+}
+
+static void start_svc(struct svc *s)
+{
+    free(s->err); s->err = 0;
+    s->state = S_STARTING; s->phase = P_PRE; s->pi = 0; s->since = w_now; s->crash = 0; s->killed = 0;
+    s->deadline = s->d.start_ms ? w_now + s->d.start_ms : 0;
+    svclog(s, "starting (%s %s)", fmtname[s->d.w_fmt], kindname[s->d.kind]);
+    spawn_log(s);
+    dirty = 1;
+    w_step(s);
+}
+
+static void start_failed(struct svc *s, const char *why, int st)
+{
+    kill_aux(s);
+    if (s->pid > 1) { sig_main(s, SIGKILL); s->pid = 0; }
+    free(s->err); s->err = w_xstrdup(why);
+    svclog(s, "start failed: %s", why);
+    s->laststatus = st; s->crash = 1; s->state = S_STOPPING;
+    s->phase = P_FINISH; s->pi = 0;
+    finish_step(s);
+}
+
+/* run one helper command as the service's aux process: 1 running, 0 failed but ignored, -1 failed */
+static int runstep(struct svc *s, struct w_cmd *c, char **extra)
+{
+    pid_t p = spawn_cmd(s, c, ROLE_AUX, extra);
+    if (p > 0) { s->apid = p; return 1; }
+    return (c->fl & CF_IGN) ? 0 : -1;
+}
+
+static void track_pid(struct svc *s)
+{
+    pid_t p = 0;
+    if (s->d.pidfile) {
+        for (int i = 0; i < 20 && !(p = read_pidfile(s->d.pidfile)); i++) { struct timespec ts = {0, 25000000}; nanosleep(&ts, 0); }
+    }
+    if (!p && s->d.w_fmt == F_OPENRC) { char *f = rp("/run/winchester/state/%s/pid", s->name); p = read_pidfile(f); unlink(f); free(f); }
+    if (!p) p = guess_child();
+    if (p > 1 && p != mypid && kill(p, 0) == 0) {
+        s->pid = p;
+        s->pgid = (pid_t)w_getpgid(p);
+        if (s->pgid <= 1 || s->pgid == mypgid) s->pgid = 0;
+        s->foreign = parent_of(p) != mypid;
+        svclog(s, "main process %d", (int)p);
+    }
+}
+
+static void w_step(struct svc *s)
+{
+    for (;;) switch (s->phase) {
+    case P_PRE:
+        if (s->pi < s->d.pre.n) {
+            int r = runstep(s, &s->d.pre.c[s->pi], 0);
+            if (r == 1) return;
+            if (r < 0) { start_failed(s, "start-pre command could not run", 127 << 8); return; }
+            s->pi++; continue;
+        }
+        s->phase = P_START; s->pi = 0; continue;
+    case P_START:
+        if (s->d.kind == K_PROCESS) {
+            pid_t p = spawn_cmd(s, &s->d.start.c[0], ROLE_MAIN, 0);
+            if (p < 0) { char *w = w_fmt("cannot run %s: %s", s->d.start.c[0].line, strerror(errno)); start_failed(s, w, 127 << 8); free(w); return; }
+            s->pid = p; s->pgid = p; s->state = S_RUNNING; s->since = w_now; s->deadline = 0;
+            svclog(s, "running, pid %d", (int)p);
+            s->phase = P_POST; s->pi = 0; dirty = 1; continue;
+        }
+        if (s->d.kind != K_INTERNAL && s->pi < s->d.start.n) {
+            int r = runstep(s, &s->d.start.c[s->pi], 0);
+            if (r == 1) return;
+            if (r < 0) { start_failed(s, "start command could not run", 127 << 8); return; }
+            s->pi++; continue;
+        }
+        if (s->d.kind == K_FORKING || s->d.kind == K_SCRIPTED) track_pid(s);
+        if (s->d.kind == K_FORKING && !s->pid && s->d.pidfile) { start_failed(s, "no main process (pid file empty or stale)", 1 << 8); return; }
+        s->state = s->d.kind == K_ONESHOT ? S_DONE : S_RUNNING; s->since = w_now; s->deadline = 0;
+        svclog(s, "%s", s->state == S_DONE ? "done" : "running");
+        s->phase = P_POST; s->pi = 0; dirty = 1; continue;
+    case P_POST:
+        if (s->pi < s->d.post.n) {
+            int r = runstep(s, &s->d.post.c[s->pi], 0);
+            if (r == 1) return;
+            if (r < 0) { start_failed(s, "start-post command could not run", 127 << 8); return; }
+            s->pi++; continue;
+        }
+        s->phase = P_NONE; return;
+    default:
+        return;
+    }
+}
+
+static void stop_svc(struct svc *s)
+{
+    s->stopq = 0;
+    if (s->state == S_STOPPED || s->state == S_FAILED) return;
+    if (s->state == S_WAITING) { s->state = S_STOPPED; stop_log(s); svclog(s, "stopped"); dirty = 1; return; }
+    if (s->state == S_STOPPING) return;
+    int was_done = s->state == S_DONE;
+    s->state = S_STOPPING; s->crash = 0; dirty = 1;
+    svclog(s, "stopping");
+    kill_aux(s);
+    if (was_done && !s->d.remain) { stopped_now(s); return; }
+    s->phase = P_STOP; s->pi = 0; s->deadline = s->d.stop_ms ? w_now + s->d.stop_ms : 0;
+    stop_step(s);
+}
+
+static void stop_step(struct svc *s)
+{
+    while (s->pi < s->d.stop.n) {
+        if (runstep(s, &s->d.stop.c[s->pi], 0) == 1) return;
+        s->pi++;
+    }
+    if (s->pid > 1) {
+        s->phase = P_KILL; s->killed = 0;
+        sig_main(s, s->d.killsig);
+        s->deadline = w_now + (s->d.stop_ms ? s->d.stop_ms : 10000);
+        return;
+    }
+    s->phase = P_FINISH; s->pi = 0;
+    finish_step(s);
+}
+
+static void finish_step(struct svc *s)
+{
+    while (s->pi < s->d.finish.n) {
+        char a[16], b[16]; char *extra[3] = { a, b, 0 };
+        int st = s->laststatus;
+        snprintf(a, sizeof a, "%d", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        snprintf(b, sizeof b, "%d", WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+        if (runstep(s, &s->d.finish.c[s->pi], extra) == 1) { s->deadline = w_now + 10000; return; }
+        s->pi++;
+    }
+    stopped_now(s);
+}
+
+static void main_exit(struct svc *s, int st)
+{
+    char t[64]; describe(st, t, sizeof t);
+    svclog(s, "process %d %s", (int)s->pid, t);
+    s->pid = 0; s->laststatus = st; s->foreign = 0; dirty = 1;
+    if (s->state == S_STOPPING) {
+        if (s->phase == P_KILL) { s->phase = P_FINISH; s->pi = 0; s->deadline = 0; finish_step(s); }
+        return;   /* P_STOP: the stop command is still running; it finishes the job */
+    }
+    /* it died on its own */
+    kill_aux(s);
+    s->crash = 1; s->state = S_STOPPING; s->phase = P_FINISH; s->pi = 0; s->deadline = 0;
+    finish_step(s);
+}
+
+static void aux_exit(struct svc *s, int st)
+{
+    s->apid = 0; dirty = 1;
+    int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    struct w_cmd *c = 0;
+    switch (s->phase) {
+    case P_PRE: c = &s->d.pre.c[s->pi]; break;
+    case P_START: c = &s->d.start.c[s->pi]; break;
+    case P_POST: c = &s->d.post.c[s->pi]; break;
+    case P_STOP: s->pi++; stop_step(s); return;
+    case P_FINISH: s->pi++; finish_step(s); return;
+    default: return;
+    }
+    if (!ok && !(c->fl & CF_IGN)) {
+        char t[64], *w; describe(st, t, sizeof t);
+        w = w_fmt("%s %s", s->phase == P_PRE ? "start-pre" : s->phase == P_POST ? "start-post" : "start", t);
+        start_failed(s, w, st); free(w);
+        return;
+    }
+    s->pi++;
+    w_step(s);
+}
+
+static void log_exit(struct svc *s, int st)
+{
+    (void)st;
+    s->lpid = 0;
+    if (s->state == S_STOPPED || s->state == S_FAILED) { if (s->lfd[0] >= 0) stop_log(s); }
+}
+
+static void reaped(pid_t p, int st)
+{
+    for (int i = 0; i < nS; i++) {
+        struct svc *s = S[i];
+        if (s->apid == p) { aux_exit(s, st); return; }
+        if (s->pid == p) { main_exit(s, st); return; }
+        if (s->lpid == p) { log_exit(s, st); return; }
+    }
+}
+
+/* ---------------------------------------------------------------- dependencies and scheduling */
+
+static int gen;
+/* the services s is ordered after: its after list, and everything that says "before s" */
+static int orderdeps(struct svc *s, struct svc **out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < s->d.after.n && n < max; i++) {
+        struct svc *d = resolve(s->d.after.v[i]);
+        if (d && d != s) out[n++] = d;
+    }
+    for (int i = 0; i < nS && n < max; i++) {
+        struct svc *t = S[i];
+        if (t == s) continue;
+        int hit = sv_has(&t->d.before, s->name);
+        for (int j = 0; !hit && j < s->d.provide.n; j++) hit = sv_has(&t->d.before, s->d.provide.v[j]);
+        if (hit) out[n++] = t;
+    }
+    return n;
+}
+static int rankn;
+static void visit(struct svc *s)
+{
+    if (s->vis == gen * 2 + 1) return;
+    if (s->vis == gen * 2) { svclog(s, "dependency loop: ignoring an ordering edge"); return; }
+    s->vis = gen * 2;
+    struct svc *d[128]; int n = orderdeps(s, d, 128);
+    for (int i = 0; i < n; i++) visit(d[i]);
+    s->vis = gen * 2 + 1; s->rank = rankn++;
+}
+static void ranks(void) { gen++; rankn = 0; for (int i = 0; i < nS; i++) visit(S[i]); }
+
+static void fail_dep(struct svc *s, const char *why)
+{
+    free(s->err); s->err = w_xstrdup(why); s->queued = 0; s->state = S_FAILED; dirty = 1;
+    svclog(s, "not started: %s", why);
+}
+
+/* pull a service and what it needs into the set that should be up */
+static int mark(const char *name, int soft, struct w_buf *msg, int depth)
+{
+    char *why = 0; struct svc *s = load(name, &why);
+    if (!s) {
+        if (msg && !soft) bprintf(msg, "%s\n", why ? why : "no such service");
+        free(why); return -1;
+    }
+    free(why);
+    if (s->vis == -gen || depth > 64) return up(s) || s->queued || s->state == S_STARTING ? 0 : 0;
+    s->vis = -gen;
+    s->want = 1; dirty = 1;
+    if (s->state == S_WAITING) { s->state = S_STOPPED; }
+    if (s->state == S_STOPPED || s->state == S_FAILED || s->state == S_STOPPING) s->queued = 1;
+    for (int i = 0; i < s->d.need.n; i++) {
+        const char *n = s->d.need.v[i];
+        if (resolve(n) && resolve(n) != s) { mark(resolve(n)->name, 0, msg, depth + 1); continue; }
+        char *p = 0; char *b = strip_service(n); int f = discover(b, &p); free(p); free(b);
+        if (f < 0) {
+            /* no such service: OpenRC's needs are often virtual (net, logger) with no provider chambered */
+            int virt = s->d.w_fmt == F_OPENRC;
+            for (int j = 0; virt && j < nS; j++) if (sv_has(&S[j]->d.provide, n)) virt = 0;
+            if (virt) { svclog(s, "needs '%s', which nothing provides: going on without it", n); continue; }
+            char *w = w_fmt("needs '%s', which does not exist", n);
+            if (msg) bprintf(msg, "%s: %s\n", s->name, w);
+            fail_dep(s, w); free(w);
+            return -1;
+        }
+        if (mark(n, 0, msg, depth + 1) < 0) { char *w = w_fmt("dependency '%s' cannot start", n); fail_dep(s, w); free(w); return -1; }
+    }
+    for (int i = 0; i < s->d.want.n; i++) {
+        struct svc *d = resolve(s->d.want.v[i]);
+        if (d != s) mark(d ? d->name : s->d.want.v[i], 1, 0, depth + 1);
+    }
+    for (int i = 0; i < s->d.use.n; i++) {
+        struct svc *d = resolve(s->d.use.v[i]);
+        if (d == s) continue;
+        if ((d && d->want) || enabled(s->d.use.v[i])) mark(d ? d->name : s->d.use.v[i], 1, 0, depth + 1);
+    }
+    return 0;
+}
+
+static int fire(const char *name, struct w_buf *msg)
+{
+    gen++;
+    int r = mark(name, 0, msg, 0);
+    gen++;
+    return r;
+}
+
+/* stop a service, and what needs it first */
+static void cease(struct svc *s, int cascade)
+{
+    s->want = 0; s->queued = 0; dirty = 1;
+    if (s->state == S_WAITING) { stop_svc(s); return; }
+    if (active(s)) s->stopq = 1;
+    if (!cascade) return;
+    for (int i = 0; i < nS; i++) {
+        struct svc *t = S[i];
+        if (t == s || !t->want) continue;
+        int hit = 0;
+        for (int j = 0; j < t->d.need.n && !hit; j++) hit = resolve(t->d.need.v[j]) == s;
+        if (hit) cease(t, 1);
+    }
+}
+
+static void schedule(void)
+{
+    for (int round = 0; round < 64; round++) {
+        dirty = 0;
+        ranks();
+        for (int i = 0; i < nS; i++) {
+            struct svc *s = S[i];
+            if (s->queued && (s->state == S_STOPPED || s->state == S_FAILED)) {
+                struct svc *d[128]; int n = orderdeps(s, d, 128), blocked = 0;
+                for (int j = 0; j < n; j++)
+                    if (d[j]->rank < s->rank && (d[j]->queued || d[j]->state == S_STARTING || d[j]->state == S_WAITING || (d[j]->state == S_STOPPING && d[j]->want))) blocked = 1;
+                const char *badneed = 0;
+                for (int j = 0; j < s->d.need.n; j++) {
+                    struct svc *t = resolve(s->d.need.v[j]);
+                    if (t && t != s && !t->queued && !active(t) && t->state != S_DONE) {
+                        int ordered = 0;
+                        for (int k = 0; k < n; k++) if (d[k] == t) ordered = 1;
+                        if (ordered || t->state == S_FAILED) badneed = t->name;
+                    }
+                }
+                if (badneed) { char *w = w_fmt("dependency '%s' %s", badneed, resolve(badneed)->state == S_FAILED ? "failed" : "is not running"); fail_dep(s, w); free(w); continue; }
+                if (blocked) continue;
+                s->queued = 0;
+                start_svc(s);
+            }
+            if (s->stopq && s->state != S_STOPPING) {
+                int blocked = 0;
+                for (int j = 0; j < nS && !blocked; j++) {
+                    struct svc *t = S[j];
+                    if (t == s || t->rank <= s->rank) continue;
+                    if (!(t->stopq || t->state == S_STOPPING)) continue;
+                    struct svc *d[128]; int n = orderdeps(t, d, 128);
+                    for (int k = 0; k < n; k++) if (d[k] == s) blocked = 1;
+                }
+                if (!blocked) stop_svc(s);
+            }
+        }
+        if (!dirty) break;
+    }
+}
+
+/* ---------------------------------------------------------------- reports */
+
+static void status_line(struct w_buf *b, struct svc *s, int verbose)
+{
+    char t[32];
+    bprintf(b, "%s: %s", s->name, stname[s->state]);
+    if (s->pid > 0) bprintf(b, ", pid %d", (int)s->pid);
+    if (up(s)) { dur(w_now - s->since, t, sizeof t); bprintf(b, ", up %s", t); }
+    if (s->state == S_WAITING) { dur(s->next_try - w_now + 999, t, sizeof t); bprintf(b, " in %s", t); }
+    if (s->restarts) bprintf(b, ", %d restart%s", s->restarts, s->restarts == 1 ? "" : "s");
+    if (s->err && (s->state == S_FAILED || s->state == S_WAITING)) bprintf(b, " (%s)", s->err);
+    bprintf(b, "\n");
+    if (!verbose) return;
+    if (s->d.desc) bprintf(b, "  %s\n", s->d.desc);
+    bprintf(b, "  %s %s, %s\n", fmtname[s->d.w_fmt], kindname[s->d.kind], s->d.path ? s->d.path : "built in");
+    char *lp = logpath(s); bprintf(b, "  log %s\n", lp); free(lp);
+    if (enabled(s->name)) bprintf(b, "  chambered\n");
+}
+
+static void show_def(struct w_buf *b, struct svc *s)
+{
+    struct w_def *d = &s->d;
+    bprintf(b, "name      %s\nformat    %s\nfile      %s\ntype      %s\n", s->name, fmtname[d->w_fmt], d->path, kindname[d->kind]);
+    if (d->desc) bprintf(b, "desc      %s\n", d->desc);
+    struct { const char *k; strv *l; } ls[] = { {"need", &d->need}, {"want", &d->want}, {"use", &d->use}, {"after", &d->after}, {"before", &d->before}, {"provide", &d->provide}, {"env", &d->env}, {"envfile", &d->envfile}, {0, 0} };
+    for (int i = 0; ls[i].k; i++) if (ls[i].l->n) {
+        bprintf(b, "%-9s", ls[i].k);
+        for (int j = 0; j < ls[i].l->n; j++) bprintf(b, " %s", ls[i].l->v[j]);
+        bprintf(b, "\n");
+    }
+    struct { const char *k; cmdv *l; } cs[] = { {"pre", &d->pre}, {"start", &d->start}, {"post", &d->post}, {"stop", &d->stop}, {"finish", &d->finish}, {0, 0} };
+    for (int i = 0; cs[i].k; i++) for (int j = 0; j < cs[i].l->n; j++) {
+        int f = cs[i].l->c[j].fl;
+        bprintf(b, "%-9s %s%s%s%s\n", cs[i].k, f & CF_RCFN ? "sh: " : "", f & CF_IGN ? "-" : "", f & CF_ROOT && !(f & CF_RCFN) ? "+" : "", cs[i].l->c[j].line);
+    }
+    if (d->pidfile) bprintf(b, "pidfile   %s\n", d->pidfile);
+    if (d->user) bprintf(b, "user      %s%s%s\n", d->user, d->group ? ":" : "", d->group ? d->group : "");
+    else if (d->group) bprintf(b, "group     %s\n", d->group);
+    if (d->workdir) bprintf(b, "workdir   %s\n", d->workdir);
+    if (d->logrun) bprintf(b, "logger    %s\n", d->logrun);
+    char *lp = logpath(s); bprintf(b, "log       %s\n", lp); free(lp);
+    bprintf(b, "restart   %s", rsname[d->restart]);
+    if (d->restart != RS_NO) {
+        if (d->w_fmt == F_RUNIT) bprintf(b, " (1s if it lived under 1s)");
+        else bprintf(b, " after %ldms", d->restart_ms);
+        if (d->limit_n) bprintf(b, ", at most %d in %lds", d->limit_n, d->limit_ms / 1000);
+    }
+    bprintf(b, "\n");
+    if (d->kind == K_ONESHOT) bprintf(b, "remain    %s\n", d->remain ? "yes" : "no");
+    if (d->down) bprintf(b, "down      yes (not started at boot)\n");
+    if (d->console) bprintf(b, "console   %s\n", d->tty ? d->tty : "/dev/console");
+}
+
+/* ---------------------------------------------------------------- the control socket */
+
+enum { OP_FIRE, OP_CEASE, OP_RESTART, OP_MAGDUMP };
+struct waiter { int fd, op, phase, n, code; struct svc *v[64]; struct w_buf out; };
+static struct waiter *W[64]; static int nW;
+struct conn { int fd; uid_t uid; char b[1024]; int n; };
+static struct conn *C[64]; static int nC;
+static int lfd = -1, sigp[2];
+
+static void reply(int fd, struct w_buf *b, int code)
+{
+    bprintf(b, "=%d\n", code);
+    fcntl(fd, F_SETFL, 0);
+    struct timeval tv = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    for (size_t o = 0; o < b->n; ) {
+        ssize_t r = write(fd, b->p + o, b->n - o);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        o += r;
+    }
+    close(fd);
+    free(b->p); b->p = 0; b->n = b->cap = 0;
+}
+
+static void check_waiters(void)
+{
+    for (int i = 0; i < nW; i++) {
+        struct waiter *w = W[i]; int done = 1;
+        for (int j = 0; j < w->n; j++) {
+            struct svc *s = w->v[j];
+            if (!s) continue;
+            if (w->op == OP_FIRE || (w->op == OP_RESTART && w->phase == 1)) {
+                if (up(s)) { bprintf(&w->out, "%s: %s\n", s->name, s->state == S_DONE ? "done" : "fired"); w->v[j] = 0; }
+                else if (s->state == S_FAILED || s->state == S_WAITING || (s->state == S_STOPPED && !s->queued)) {
+                    bprintf(&w->out, "%s: %s%s%s\n", s->name, s->state == S_WAITING ? "crashed, restarting" : "failed",
+                            s->err ? ": " : "", s->err ? s->err : "");
+                    w->code = 1; w->v[j] = 0;
+                } else done = 0;
+            } else {
+                if ((s->state == S_STOPPED || s->state == S_FAILED) && !s->stopq) {
+                    if (w->op == OP_RESTART) { done = 0; continue; }
+                    bprintf(&w->out, "%s: ceased\n", s->name); w->v[j] = 0;
+                } else done = 0;
+            }
+        }
+        if (w->op == OP_RESTART && w->phase == 0) {
+            int all = 1;
+            for (int j = 0; j < w->n; j++) if (w->v[j] && !((w->v[j]->state == S_STOPPED || w->v[j]->state == S_FAILED) && !w->v[j]->stopq)) all = 0;
+            if (all) {
+                w->phase = 1;
+                for (int j = 0; j < w->n; j++) if (w->v[j]) {
+                    w->v[j]->restarts = 0; w->v[j]->nhist = 0;
+                    if (fire(w->v[j]->name, &w->out) < 0) { w->code = 1; w->v[j] = 0; }
+                }
+                schedule();
+                i--; continue;   /* look again: it may be up already */
+            }
+            continue;
+        }
+        if (done) {
+            reply(w->fd, &w->out, w->code);
+            free(w); W[i] = W[--nW]; i--;
+        }
+    }
+}
+
+static void begin_shutdown(int how);
+
+static void handle(struct conn *c, char *line)
+{
+    struct w_buf out = {0}; int code = 0;
+    char *av[70]; int ac = 0;
+    for (char *t = strtok(line, " \t\r"); t && ac < 69; t = strtok(0, " \t\r")) av[ac++] = t;
+    av[ac] = 0;
+    if (!ac) { reply(c->fd, &out, 2); return; }
+    const char *w_cmd = av[0];
+    int priv = c->uid == 0 || c->uid == (uid_t)getuid();
+    int ro = !strcmp(w_cmd, "status") || !strcmp(w_cmd, "list") || !strcmp(w_cmd, "logpath") || !strcmp(w_cmd, "ping");
+    if (!priv && !ro) { bprintf(&out, "winchester: %s: permission denied\n", w_cmd); reply(c->fd, &out, 1); return; }
+    if (!strcmp(w_cmd, "ping")) { bprintf(&out, "winchester %s, pid %d%s\n", W_VERSION, mypid, pid1 ? " (init)" : subreaper ? " (subreaper)" : ""); reply(c->fd, &out, 0); return; }
+    if (!strcmp(w_cmd, "status")) {
+        if (ac == 1) { for (int i = 0; i < nS; i++) if (active(S[i]) || S[i]->want || S[i]->state == S_FAILED) status_line(&out, S[i], 0); }
+        for (int i = 1; i < ac; i++) {
+            char *why = 0; struct svc *s = load(av[i], &why);
+            if (!s) { bprintf(&out, "%s\n", why); code = 1; }
+            else { status_line(&out, s, 1); if (!up(s)) code = code ? code : 3; }
+            free(why);
+        }
+        reply(c->fd, &out, code); return;
+    }
+    if (!strcmp(w_cmd, "list")) {
+        strv names = {0}, fmts = {0};
+        discover_all(&names, &fmts);
+        for (int i = 0; i < nS; i++) if (!sv_has(&names, S[i]->name)) { sv_add(&names, S[i]->name); sv_add(&fmts, fmtname[S[i]->d.w_fmt]); }
+        for (int i = 0; i < names.n; i++) {
+            struct svc *s = find(names.v[i]);
+            bprintf(&out, "%-28s %-8s %-10s %s\n", names.v[i], fmts.v[i], s ? stname[s->state] : "stopped", enabled(names.v[i]) ? "chambered" : "");
+        }
+        sv_free(&names); sv_free(&fmts);
+        reply(c->fd, &out, 0); return;
+    }
+    if (!strcmp(w_cmd, "logpath")) {
+        if (ac < 2) { reply(c->fd, &out, 2); return; }
+        char *why = 0; struct svc *s = load(av[1], &why);
+        if (s) { char *p = logpath(s); bprintf(&out, "%s\n", p); free(p); }
+        else { bprintf(&out, "%s\n", why); code = 1; }
+        free(why);
+        reply(c->fd, &out, code); return;
+    }
+    if (!strcmp(w_cmd, "reboot") || !strcmp(w_cmd, "poweroff") || !strcmp(w_cmd, "halt") || !strcmp(w_cmd, "exit")) {
+        int how = w_cmd[0] == 'r' ? W_RB_AUTOBOOT : w_cmd[0] == 'p' ? W_RB_POWEROFF : W_RB_HALT;
+        if (!pid1 && strcmp(w_cmd, "exit")) { bprintf(&out, "winchester: not init here; use 'exit' to stop the supervisor\n"); reply(c->fd, &out, 1); return; }
+        bprintf(&out, "winchester: %s\n", pid1 ? w_cmd : "exiting");
+        reply(c->fd, &out, 0);
+        begin_shutdown(how);
+        return;
+    }
+    int op = !strcmp(w_cmd, "fire") || !strcmp(w_cmd, "start") ? OP_FIRE :
+             !strcmp(w_cmd, "cease") || !strcmp(w_cmd, "stop") ? OP_CEASE :
+             !strcmp(w_cmd, "reload") || !strcmp(w_cmd, "restart") ? OP_RESTART :
+             !strcmp(w_cmd, "magdump") ? OP_MAGDUMP : -1;
+    if (op < 0) { bprintf(&out, "winchester: unknown command '%s'\n", w_cmd); reply(c->fd, &out, 2); return; }
+    if (ac < 2) { bprintf(&out, "winchester: %s what?\n", w_cmd); reply(c->fd, &out, 2); return; }
+    if (shutting) { bprintf(&out, "winchester: shutting down\n"); reply(c->fd, &out, 1); return; }
+    struct waiter *w = w_xcalloc(sizeof *w);
+    w->fd = c->fd; w->op = op == OP_MAGDUMP ? OP_FIRE : op;
+    for (int i = 1; i < ac && w->n < 64; i++) {
+        char *why = 0; struct svc *s = load(av[i], &why);
+        if (!s) { bprintf(&w->out, "%s\n", why); w->code = 1; free(why); continue; }
+        free(why);
+        if (op == OP_FIRE) {
+            s->restarts = 0; s->nhist = 0;
+            if (fire(s->name, &w->out) < 0 && s->state != S_FAILED) { w->code = 1; continue; }
+        } else if (op == OP_CEASE) cease(s, 1);
+        else if (op == OP_RESTART) { if (active(s)) cease(s, 0); s->want = 1; }
+        else {   /* magdump: kill -9 the lot, no stop scripts, and start cold */
+            kill_aux(s);
+            if (s->pid > 1) { s->d.killgroup = s->d.killgroup; sig_main(s, SIGKILL); }
+            if (active(s)) svclog(s, "magdump: killed");
+            s->pid = 0; s->phase = P_NONE; s->state = S_STOPPED; s->stopq = 0; s->deadline = 0;
+            s->restarts = 0; s->nhist = 0; stop_log(s);
+            fire(s->name, &w->out);
+        }
+        w->v[w->n++] = s;
+    }
+    W[nW++] = w;
+    schedule();
+    check_waiters();
+}
+
+static int open_socket(void)
+{
+    struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+    if (strlen(sockpath) >= sizeof a.sun_path) { w_say("socket path too long: %s", sockpath); return -1; }
+    strcpy(a.sun_path, sockpath);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0) { close(fd); w_say("another winchester answers on %s", sockpath); return -2; }
+    close(fd);
+    unlink(sockpath);
+    char *d = w_xstrdup(sockpath), *sl = strrchr(d, '/');
+    if (sl && sl != d) { *sl = 0; mkdirp(d, 0755); }
+    free(d);
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 16) < 0) {
+        w_say("%s: %s", sockpath, strerror(errno)); if (fd >= 0) close(fd); return -1;
+    }
+    chmod(sockpath, 0666);   /* anyone may ask for status; only root (or our own user) may change things */
+    return fd;
+}
+
+/* ---------------------------------------------------------------- PID 1 */
+
+static int is_mountpoint(const char *p)
+{
+    struct stat a, b; char *up = w_fmt("%s/..", p);
+    int r = stat(p, &a) == 0 && stat(up, &b) == 0 && (a.st_dev != b.st_dev || a.st_ino == b.st_ino);
+    free(up);
+    return r;
+}
+static void mnt(const char *src, const char *dir, const char *type, unsigned long fl, const char *data)
+{
+    char *p = rp("%s", dir);
+    mkdirp(p, 0755);
+    if (!is_mountpoint(p) && mount(src, p, type, fl, data) < 0) w_say("mount %s on %s: %s", type, p, strerror(errno));
+    free(p);
+}
+
+static void run_hook(const char *name, long timeout_ms)
+{
+    char *p = rp("/etc/winchester/%s", name);
+    if (!isreg(p)) { free(p); return; }
+    w_say("running %s", p);
+    pid_t c = fork();
+    if (c == 0) {
+        sigset_t m; sigemptyset(&m); sigprocmask(SIG_SETMASK, &m, 0);
+        char *av[] = { (char *)SH, p, 0 };
+        if (isexec(p)) execve(p, av + 1, environ);
+        execve(SH, av, environ);
+        _exit(127);
+    }
+    if (c < 0) { free(p); return; }
+    long long end = mono() + timeout_ms;
+    for (;;) {
+        int st; pid_t r = waitpid(-1, &st, WNOHANG);
+        if (r == c) { if (!WIFEXITED(st) || WEXITSTATUS(st)) w_say("%s failed", p); break; }
+        if (r > 0) { reaped(r, st); continue; }
+        if (r < 0 && errno == ECHILD) break;
+        if (timeout_ms && mono() > end) { w_say("%s takes too long, killing it", p); kill(c, SIGKILL); }
+        struct timespec ts = {0, 20000000}; nanosleep(&ts, 0);
+    }
+    free(p);
+}
+
+static void set_hostname(void)
+{
+    char *p = rp("/etc/hostname"), *t = readfile(p), *h = 0;
+    free(p);
+    if (t) h = w_trim(t);
+    else {
+        p = rp("/etc/conf.d/hostname"); t = readfile(p); free(p);
+        if (t) {
+            char *k = strstr(t, "hostname=");
+            if (k) { h = k + 9; h[strcspn(h, "\n")] = 0; h = w_trim(h); size_t n = strlen(h); if (n >= 2 && (*h == '"' || *h == '\'')) { h[n - 1] = 0; h++; } }
+        }
+    }
+    if (h && *h) {
+        h[strcspn(h, " \t\n")] = 0;
+        if (sethostname(h, strlen(h)) < 0) w_say("hostname %s: %s", h, strerror(errno));
+    }
+    free(t);
+}
+
+static void sysctl_apply(void)
+{
+    const char *dirs[] = { "/usr/lib/sysctl.d", "/lib/sysctl.d", "/run/sysctl.d", "/etc/sysctl.d", 0 };
+    strv names = {0}, paths = {0};
+    for (int i = 0; dirs[i]; i++) {
+        char *d = rp("%s", dirs[i]); strv l = {0}; listdir(d, &l);
+        for (int j = 0; j < l.n; j++) {
+            size_t n = strlen(l.v[j]);
+            if (n < 6 || strcmp(l.v[j] + n - 5, ".conf")) continue;
+            char *p = w_fmt("%s/%s", d, l.v[j]); int k;
+            for (k = 0; k < names.n; k++) if (!strcmp(names.v[k], l.v[j])) break;
+            if (k < names.n) { free(paths.v[k]); paths.v[k] = p; }   /* a later directory overrides */
+            else { sv_add(&names, l.v[j]); sv_add(&paths, p); free(p); }
+        }
+        sv_free(&l); free(d);
+    }
+    for (int i = 1; i < names.n; i++)
+        for (int j = i; j > 0 && strcmp(names.v[j - 1], names.v[j]) > 0; j--) {
+            char *t = names.v[j]; names.v[j] = names.v[j - 1]; names.v[j - 1] = t;
+            t = paths.v[j]; paths.v[j] = paths.v[j - 1]; paths.v[j - 1] = t;
+        }
+    char *etc = rp("/etc/sysctl.conf"); sv_add(&paths, etc); free(etc);
+    const char *base = getenv("WINCHESTER_SYSCTL");
+    char *sys = base ? w_xstrdup(base) : rp("/proc/sys");
+    for (int i = 0; i < paths.n; i++) {
+        char *t = readfile(paths.v[i]);
+        if (!t) continue;
+        for (char *l = strtok(t, "\n"); l; l = strtok(0, "\n")) {
+            char *x = w_trim(l);
+            if (!*x || *x == '#' || *x == ';') continue;
+            int quiet = *x == '-'; if (quiet) x++;
+            char *eq = strchr(x, '='); if (!eq) continue;
+            *eq = 0;
+            char *k = w_trim(x), *v = w_trim(eq + 1);
+            size_t fs = strcspn(k, "./");
+            int slashes = k[fs] == '/';
+            char *p = w_fmt("%s/%s", sys, k);
+            if (!slashes) for (char *q = p + strlen(sys) + 1; *q; q++) if (*q == '.') *q = '/';
+            int fd = open(p, O_WRONLY | O_CLOEXEC);
+            if (fd < 0 || write(fd, v, strlen(v)) < 0) { if (!quiet) w_say("sysctl %s: %s", k, strerror(errno)); }
+            if (fd >= 0) close(fd);
+            free(p);
+        }
+        free(t);
+    }
+    free(sys); sv_free(&names); sv_free(&paths);
+}
+
+static int kernel_single(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "single") || !strcmp(argv[i], "-s") || !strcmp(argv[i], "S") || !strcmp(argv[i], "emergency")) return 1;
+    char *t = readfile("/proc/cmdline"); int r = 0;
+    if (t) { for (char *w = strtok(t, " \n"); w; w = strtok(0, " \n")) if (!strcmp(w, "winchester.rescue") || !strcmp(w, "single")) r = 1; free(t); }
+    return r;
+}
+
+static void pid1_boot(void)
+{
+    umask(022);
+    setsid();
+    mnt("proc", "/proc", "proc", W_MS_NOSUID | W_MS_NODEV | W_MS_NOEXEC, 0);
+    mnt("sysfs", "/sys", "sysfs", W_MS_NOSUID | W_MS_NODEV | W_MS_NOEXEC, 0);
+    mnt("dev", "/dev", "devtmpfs", W_MS_NOSUID, "mode=0755");
+    mnt("devpts", "/dev/pts", "devpts", W_MS_NOSUID | W_MS_NOEXEC, "gid=5,mode=0620,ptmxmode=000");
+    mnt("shm", "/dev/shm", "tmpfs", W_MS_NOSUID | W_MS_NODEV, "mode=1777");
+    mnt("run", "/run", "tmpfs", W_MS_NOSUID | W_MS_NODEV, "mode=0755");
+    mnt("tmp", "/tmp", "tmpfs", W_MS_NOSUID | W_MS_NODEV, "mode=1777");
+    static const char *ln[][2] = { {"/proc/self/fd", "/dev/fd"}, {"/proc/self/fd/0", "/dev/stdin"}, {"/proc/self/fd/1", "/dev/stdout"}, {"/proc/self/fd/2", "/dev/stderr"} };
+    for (int i = 0; i < 4; i++) { char *p = rp("%s", ln[i][1]); symlink(ln[i][0], p); free(p); }
+    char *p = rp("/run/lock"); mkdir(p, 01777); chmod(p, 01777); free(p);
+    if (!*R) {
+        int fd = open("/dev/console", O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); close(fd); }
+    }
+    w_reboot(W_RB_CAD_OFF);   /* ctrl-alt-del: SIGINT to us */
+    w_say("winchester %s: booting", W_VERSION);
+    set_hostname();
+    run_hook("boot", 0);
+    sysctl_apply();
+}
+
+static void umount_all(void)
+{
+    char *t = readfile("/proc/self/mounts");
+    if (!t) return;
+    strv m = {0};
+    static const char *keep[] = { "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "pstore", "efivarfs", "bpf", "mqueue", "hugetlbfs", "configfs", "fusectl", "binfmt_misc", "autofs", "rootfs", 0 };
+    for (char *l = strtok(t, "\n"); l; l = strtok(0, "\n")) {
+        char *f[3] = {0}; int i = 0;
+        for (char *s = l; i < 3 && s; i++) { f[i] = s; s = strchr(s, ' '); if (s) *s++ = 0; }
+        if (i < 3) continue;
+        int api = 0;
+        for (int k = 0; keep[k]; k++) if (!strcmp(f[2], keep[k])) api = 1;
+        if (api || !strcmp(f[1], "/")) continue;
+        /* \040 and friends */
+        char *o = f[1];
+        for (char *s = f[1]; *s; s++) {
+            if (s[0] == '\\' && s[1] >= '0' && s[1] <= '7' && s[2] && s[3]) { *o++ = (char)((s[1] - '0') * 64 + (s[2] - '0') * 8 + (s[3] - '0')); s += 3; }
+            else *o++ = *s;
+        }
+        *o = 0;
+        if (*R && strncmp(f[1], R, strlen(R))) continue;   /* a test root: only what is under it */
+        sv_add(&m, f[1]);
+    }
+    free(t);
+    for (int i = m.n - 1; i >= 0; i--)
+        if (w_umount_detach(m.v[i]) < 0) w_say("umount %s failed", m.v[i]);
+    sv_free(&m);
+}
+
+static void reap_for(long ms)
+{
+    long long end = mono() + ms;
+    for (;;) {
+        int st; pid_t r = waitpid(-1, &st, WNOHANG);
+        if (r > 0) continue;
+        if (r < 0 && errno == ECHILD) return;
+        if (mono() >= end) return;
+        struct timespec ts = {0, 20000000}; nanosleep(&ts, 0);
+    }
+}
+
+static void pid1_final(int how)
+{
+    run_hook("shutdown", 10000);
+    w_say("sending all processes the TERM signal");
+    kill(-1, SIGTERM); kill(-1, SIGCONT);
+    reap_for(3000);
+    w_say("sending all processes the KILL signal");
+    kill(-1, SIGKILL);
+    reap_for(1000);
+    sync();
+    umount_all();
+    if (!*R && mount("", "/", "", W_MS_REMOUNT | W_MS_RDONLY, "") < 0) w_say("remount / read-only: %s", strerror(errno));
+    sync();
+    w_say("%s", how == W_RB_AUTOBOOT ? "rebooting" : how == W_RB_POWEROFF ? "powering off" : "halting");
+    w_reboot(how);
+    w_say("reboot: %s", strerror(errno));
+    for (;;) pause();   /* PID 1 must not return */
+}
+
+static void begin_shutdown(int how)
+{
+    if (shutting) return;
+    shutting = 1; shut_how = how; shut_deadline = mono() + 30000;
+    w_say("%s: stopping services", pid1 ? "shutting down" : "exiting");
+    for (int i = 0; i < nS; i++) {
+        struct svc *s = S[i];
+        s->want = 0; s->queued = 0;
+        if (s->state == S_WAITING) { s->state = S_STOPPED; stop_log(s); }
+        else if (active(s)) s->stopq = 1;
+    }
+    dirty = 1;
+}
+
+static void finish_shutdown(void)
+{
+    for (int i = 0; i < nS; i++) {   /* whatever would not stop in time */
+        struct svc *s = S[i];
+        if (s->pid > 1) sig_main(s, SIGKILL);
+        if (s->apid > 1) kill_aux(s);
+        if (s->lpid > 1) kill(s->lpid, SIGKILL);
+    }
+    for (int i = 0; i < nC; i++) close(C[i]->fd);
+    for (int i = 0; i < nW; i++) close(W[i]->fd);
+    if (lfd >= 0) { close(lfd); unlink(sockpath); }
+    if (pid1) pid1_final(shut_how);
+    reap_for(500);
+    w_say("stopped");
+    _exit(0);
+}
+
+/* ---------------------------------------------------------------- the daemon */
+
+static void on_signal(int sig) { char c = (char)sig; int e = errno; write(sigp[1], &c, 1); errno = e; }
+
+static void boot_services(int rescue)
+{
+    if (rescue) {
+        struct svc *s = w_xcalloc(sizeof *s);
+        s->name = w_xstrdup("rescue"); s->lfd[0] = s->lfd[1] = -1;
+        def_init(&s->d);
+        s->d.w_fmt = F_BUILTIN; s->d.kind = K_PROCESS; s->d.restart = RS_ALWAYS; s->d.restart_ms = 500; s->d.limit_n = 0;
+        s->d.console = 1; s->d.tty = w_xstrdup("/dev/console"); s->d.desc = w_xstrdup("rescue shell on the console");
+        cv_add(&s->d.start, SH, CF_EXEC);
+        S = w_xrealloc(S, (nS + 1) * sizeof *S); S[nS++] = s;
+        w_say("rescue: starting a shell on the console instead of the chambered services");
+        fire("rescue", 0);
+        return;
+    }
+    strv l = {0}; char *d = rp("/etc/winchester/enabled");
+    listdir(d, &l); free(d);
+    for (int i = 0; i < l.n; i++) {
+        char *why = 0; struct svc *s = load(l.v[i], &why);
+        if (!s) { w_say("%s", why); free(why); continue; }
+        free(why);
+        if (s->d.down) continue;
+        struct w_buf msg = {0};
+        if (fire(s->name, &msg) < 0 && msg.p) w_say("%s", w_trim(msg.p));
+        free(msg.p);
+    }
+    sv_free(&l);
+}
+
+static int daemon_main(int argc, char **argv, int start_enabled)
+{
+    mypid = getpid();
+    mypgid = (int)w_getpgid(0);
+    if (pipe2(sigp, O_CLOEXEC | O_NONBLOCK) < 0) { w_say("pipe: %s", strerror(errno)); return 1; }
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal; sa.sa_flags = SA_RESTART | SA_NOCLDSTOP; sigfillset(&sa.sa_mask);
+    int sigs[] = { SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2, 0 };
+    for (int i = 0; sigs[i]; i++) sigaction(sigs[i], &sa, 0);
+    signal(SIGPIPE, SIG_IGN);
+    int rescue = 0;
+    if (pid1) { pid1_boot(); rescue = kernel_single(argc, argv); }
+    else if (prctl(W_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0) subreaper = 1;
+    lfd = open_socket();
+    if (lfd == -2 && !pid1) return 1;
+    if (lfd < 0 && !pid1) return 1;
+    char *st = rp("/run/winchester/state"); mkdirp(st, 0755); free(st);
+    w_now = mono();
+    if (pid1 && !rescue) {   /* nothing chambered: a machine you cannot log in to is no use; give it a shell */
+        strv l = {0}; char *d = rp("/etc/winchester/enabled"); listdir(d, &l); free(d);
+        if (!l.n) rescue = 1;
+        sv_free(&l);
+    }
+    if (start_enabled || pid1) boot_services(rescue);
+    if (!pid1) w_say("supervising on %s, pid %d", sockpath, mypid);
+    for (;;) {
+        w_now = mono();
+        schedule();
+        check_waiters();
+        if (shutting) {
+            int busy = 0;
+            for (int i = 0; i < nS; i++) if (active(S[i]) || S[i]->stopq) busy = 1;
+            if (!busy || w_now >= shut_deadline) finish_shutdown();
+        }
+        long long next = w_now + 60000;
+        for (int i = 0; i < nS; i++) {
+            struct svc *s = S[i];
+            if (s->state == S_WAITING && s->next_try < next) next = s->next_try;
+            if (s->deadline && s->deadline < next) next = s->deadline;
+            if ((s->foreign && s->pid > 1) || (s->d.logrun && !s->lpid && (up(s) || s->state == S_WAITING))) if (w_now + 1000 < next) next = w_now + 1000;
+        }
+        if (shutting && shut_deadline < next) next = shut_deadline;
+        struct pollfd pf[2 + 64]; int np = 0;
+        pf[np++] = (struct pollfd){ sigp[0], POLLIN, 0 };
+        if (lfd >= 0) pf[np++] = (struct pollfd){ lfd, POLLIN, 0 };
+        for (int i = 0; i < nC; i++) pf[np++] = (struct pollfd){ C[i]->fd, POLLIN, 0 };
+        long long wait = next - w_now; if (wait < 0) wait = 0;
+        poll(pf, np, (int)wait);
+        w_now = mono();
+        /* signals */
+        char sb[64]; ssize_t n;
+        while ((n = read(sigp[0], sb, sizeof sb)) > 0) for (ssize_t i = 0; i < n; i++) {
+            int sg = sb[i];
+            if (sg == SIGCHLD) continue;
+            if (pid1) {
+                if (sg == SIGTERM || sg == SIGINT) begin_shutdown(W_RB_AUTOBOOT);
+                else if (sg == SIGUSR1) begin_shutdown(W_RB_HALT);
+                else if (sg == SIGUSR2) begin_shutdown(W_RB_POWEROFF);
+            } else if (sg == SIGTERM || sg == SIGINT) begin_shutdown(0);
+        }
+        for (;;) {
+            int ws; pid_t p = waitpid(-1, &ws, WNOHANG);
+            if (p <= 0) break;
+            reaped(p, ws);
+        }
+        /* timers */
+        for (int i = 0; i < nS; i++) {
+            struct svc *s = S[i];
+            if (s->state == S_WAITING && w_now >= s->next_try) { s->state = S_STOPPED; if (s->want) s->queued = 1; dirty = 1; }
+            if (s->foreign && s->pid > 1 && kill(s->pid, 0) < 0 && errno == ESRCH) main_exit(s, 0);
+            if (s->d.logrun && !s->lpid && (up(s) || s->state == S_STARTING)) spawn_log(s);
+            if (!s->deadline || w_now < s->deadline) continue;
+            s->deadline = 0;
+            switch (s->phase) {
+            case P_KILL:
+                if (!s->killed) { svclog(s, "still alive after %lds: KILL", s->d.stop_ms / 1000); sig_main(s, SIGKILL); s->killed = 1; s->deadline = w_now + 3000; }
+                else { svclog(s, "process %d will not die; leaving it", (int)s->pid); s->pid = 0; s->phase = P_FINISH; s->pi = 0; finish_step(s); }
+                break;
+            case P_STOP: svclog(s, "stop command takes too long"); kill_aux(s); s->pi++; s->deadline = w_now + (s->d.stop_ms ? s->d.stop_ms : 10000); stop_step(s); break;
+            case P_FINISH: kill_aux(s); s->pi++; finish_step(s); break;
+            case P_PRE: case P_START: case P_POST: start_failed(s, "timed out starting", 1 << 8); break;
+            }
+        }
+        /* the socket */
+        if (lfd >= 0) for (;;) {
+            int fd = accept4(lfd, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (fd < 0) break;
+            if (nC >= 64 || nW >= 60) { close(fd); continue; }
+            struct conn *c = w_xcalloc(sizeof *c); c->fd = fd; c->uid = (uid_t)-1;
+            struct { int pid; uid_t uid; gid_t gid; } cr; socklen_t cl = sizeof cr;
+            if (getsockopt(fd, SOL_SOCKET, W_SO_PEERCRED, &cr, &cl) == 0) c->uid = cr.uid;
+            C[nC++] = c;
+        }
+        for (int i = 0; i < nC; i++) {
+            struct conn *c = C[i];
+            ssize_t r = read(c->fd, c->b + c->n, sizeof c->b - 1 - c->n);
+            if (r < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (r <= 0 && !memchr(c->b, '\n', c->n)) { close(c->fd); free(c); C[i--] = C[--nC]; continue; }
+            if (r > 0) c->n += r;
+            c->b[c->n] = 0;
+            char *nl = strchr(c->b, '\n');
+            if (!nl && c->n < (int)sizeof c->b - 1) continue;
+            if (nl) *nl = 0;
+            C[i--] = C[--nC];
+            handle(c, c->b);
+            free(c);
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- the client */
+
+static int talk(const char *line, struct w_buf *out)
+{
+    struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", sockpath);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { if (fd >= 0) close(fd); return -1; }
+    size_t l = strlen(line);
+    if (write(fd, line, l) != (ssize_t)l || write(fd, "\n", 1) != 1) { close(fd); return -1; }
+    char t[4096]; ssize_t n;
+    for (;;) {
+        n = read(fd, t, sizeof t);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        bput(out, t, n);
+    }
+    close(fd);
+    int code = 1;
+    if (out->p) {
+        char *e = out->p + out->n;
+        if (e > out->p && e[-1] == '\n') e--;
+        char *s = e; while (s > out->p && s[-1] != '\n') s--;
+        if (*s == '=') { code = atoi(s + 1); *s = 0; out->n = s - out->p; }
+    }
+    return code;
+}
+
+static int client(int argc, char **argv)
+{
+    struct w_buf line = {0};
+    for (int i = 0; i < argc; i++) {
+        if (i) bput(&line, " ", 1);
+        bput(&line, argv[i], strlen(argv[i]));
+    }
+    struct w_buf out = {0};
+    int code = talk(line.p, &out);
+    if (code < 0) {
+        fprintf(stderr, "winchester: not running (nothing answers on %s)\n", sockpath);
+        return 4;
+    }
+    if (out.p) fputs(out.p, stdout);
+    fflush(stdout);
+    free(line.p); free(out.p);
+    return code;
+}
+
+static void w_tail(const char *path, int lines)
+{
+    char *t = readfile(path);
+    if (!t) { fprintf(stderr, "winchester: %s: %s\n", path, strerror(errno)); return; }
+    size_t n = strlen(t); char *s = t + n;
+    if (s > t && s[-1] == '\n') s--;
+    int k = 0;
+    while (s > t) { if (s[-1] == '\n' && ++k >= lines) break; s--; }
+    fputs(s, stdout);
+    free(t);
+}
+
+static int cmd_logs(int argc, char **argv)
+{
+    int follow = 0, lines = 50; const char *name = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-f")) follow = 1;
+        else if (!strcmp(argv[i], "-n") && i + 1 < argc) lines = atoi(argv[++i]);
+        else name = argv[i];
+    }
+    if (!name) { fprintf(stderr, "usage: winchester logs [-f] [-n lines] name\n"); return 2; }
+    char *path = 0;
+    char *l = w_fmt("logpath %s", name); struct w_buf out = {0};
+    int code = talk(l, &out); free(l);
+    if (code == 0 && out.p) path = w_xstrdup(w_trim(out.p));
+    else if (code > 0) { if (out.p) fputs(out.p, stderr); return code; }
+    else {
+        /* nobody running: read the definition here */
+        char *why = 0; struct svc *s = load(name, &why);
+        if (!s) { fprintf(stderr, "%s\n", why); return 1; }
+        path = logpath(s);
+    }
+    free(out.p);
+    w_tail(path, lines);
+    fflush(stdout);
+    if (follow) {
+        struct stat st; off_t at = stat(path, &st) == 0 ? st.st_size : 0;
+        for (;;) {
+            struct timespec ts = {0, 300000000}; nanosleep(&ts, 0);
+            if (stat(path, &st) < 0) continue;
+            if (st.st_size < at) at = 0;
+            if (st.st_size == at) continue;
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            lseek(fd, at, SEEK_SET);
+            char b[4096]; ssize_t n;
+            while ((n = read(fd, b, sizeof b)) > 0) { write(1, b, n); at += n; }
+            close(fd);
+        }
+    }
+    free(path);
+    return 0;
+}
+
+static int cmd_chamber(int on, int argc, char **argv)
+{
+    int code = 0;
+    if (argc < 2) { fprintf(stderr, "usage: winchester %s name...\n", on ? "chamber" : "unchamber"); return 2; }
+    char *dir = rp("/etc/winchester/enabled");
+    for (int i = 1; i < argc; i++) {
+        char *name = strip_service(argv[i]);
+        if (!validname(name)) { fprintf(stderr, "winchester: %s: not a service name\n", argv[i]); code = 1; free(name); continue; }
+        char *link = w_fmt("%s/%s", dir, name);
+        if (on) {
+            char *path = 0;
+            if (discover(name, &path) < 0) { fprintf(stderr, "winchester: %s: no such service\n", name); code = 1; }
+            else {
+                mkdirp(dir, 0755);
+                unlink(link);
+                if (symlink(path, link) < 0) { fprintf(stderr, "winchester: %s: %s\n", link, strerror(errno)); code = 1; }
+                else printf("%s: chambered\n", name);
+            }
+            free(path);
+        } else {
+            if (unlink(link) < 0) { fprintf(stderr, "winchester: %s: %s\n", name, errno == ENOENT ? "not chambered" : strerror(errno)); code = 1; }
+            else printf("%s: unchambered\n", name);
+        }
+        free(link); free(name);
+    }
+    free(dir);
+    return code;
+}
+
+static int cmd_show(int argc, char **argv)
+{
+    int code = 0;
+    for (int i = 1; i < argc; i++) {
+        char *why = 0; struct svc *s = load(argv[i], &why);
+        if (!s) { fprintf(stderr, "winchester: %s\n", why); code = 1; free(why); continue; }
+        struct w_buf b = {0}; show_def(&b, s);
+        if (i > 1) fputs("\n", stdout);
+        fputs(b.p, stdout); free(b.p);
+    }
+    return code;
+}
+
+static int cmd_list_offline(void)
+{
+    strv names = {0}, fmts = {0};
+    discover_all(&names, &fmts);
+    for (int i = 0; i < names.n; i++) printf("%-28s %-8s %-10s %s\n", names.v[i], fmts.v[i], "-", enabled(names.v[i]) ? "chambered" : "");
+    return 0;
+}
+
+static void w_usage(void)
+{
+    fputs("usage: winchester command [name...]   (also: svc command, mag svc command)\n"
+          "  fire name...        start (alias: start), with what it needs\n"
+          "  cease name...       stop (alias: stop), and what needs it first\n"
+          "  reload name...      stop and start again (alias: restart)\n"
+          "  magdump name...     kill -9 everything of it, then start it cold\n"
+          "  chamber name...     start it at boot (alias: enable)\n"
+          "  unchamber name...   no longer start it at boot (alias: disable)\n"
+          "  status [name...]    what is running, or one service in full\n"
+          "  list                every service there is, in any format\n"
+          "  logs [-f] [-n N] name\n"
+          "  show name...        what winchester reads in a service file\n"
+          "  reboot | poweroff | halt    (as init)   exit    (--standalone)\n"
+          "  --standalone [-n]   supervise without being PID 1; -n: do not start the chambered services\n"
+          "services: /etc/init.d (OpenRC), /etc/sv (runit), /etc/dinit.d (dinit), systemd .service units\n"
+          "env: WINCHESTER_ROOT (path prefix), WINCHESTER_SOCK (control socket), WINCHESTER_SH (shell for OpenRC)\n", stderr);
+}
+
+static int winchester_main(int argc, char **argv)
+{
+    const char *e;
+    if ((e = getenv("WINCHESTER_ROOT")) && *e) R = e;
+    if ((e = getenv("WINCHESTER_SH")) && *e) SH = e;
+    sockpath = (e = getenv("WINCHESTER_SOCK")) && *e ? w_xstrdup(e) : rp("/run/winchester.sock");
+    const char *base = strrchr(argv[0], '/'); base = base ? base + 1 : argv[0];
+    w_now = mono();
+    mypid = getpid();
+    if (mypid == 1 || (argc > 1 && !strcmp(argv[1], "--pid1"))) { pid1 = 1; return daemon_main(argc, argv, 1); }
+    if (!strcmp(base, "init")) {
+        /* not PID 1: mounting over /run and /tmp of a running system would wreck it, so init here is telinit */
+        static char *tel[] = { 0, 0 };
+        if (argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "6"))) { tel[0] = argv[1][0] == '0' ? "poweroff" : "reboot"; return client(1, tel); }
+        fputs("winchester: init runs as PID 1; here it only takes 0 (power off) and 6 (reboot). see 'winchester help'\n", stderr);
+        return 1;
+    }
+    if (argc < 2 || !strcmp(argv[1], "help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) { w_usage(); return argc < 2 ? 2 : 0; }
+    const char *c = argv[1];
+    if (!strcmp(c, "--standalone")) return daemon_main(argc, argv, !(argc > 2 && !strcmp(argv[2], "-n")));
+    if (!strcmp(c, "version") || !strcmp(c, "--version")) { printf("winchester %s\n", W_VERSION); return 0; }
+    if (!strcmp(c, "chamber") || !strcmp(c, "enable")) return cmd_chamber(1, argc - 1, argv + 1);
+    if (!strcmp(c, "unchamber") || !strcmp(c, "disable")) return cmd_chamber(0, argc - 1, argv + 1);
+    if (!strcmp(c, "show")) return cmd_show(argc - 1, argv + 1);
+    if (!strcmp(c, "logs") || !strcmp(c, "log")) return cmd_logs(argc - 1, argv + 1);
+    if (!strcmp(c, "list")) {
+        struct w_buf out = {0}; int code = talk("list", &out);
+        if (code < 0) return cmd_list_offline();
+        if (out.p) fputs(out.p, stdout);
+        return code;
+    }
+    static const char *known[] = { "fire", "start", "cease", "stop", "reload", "restart", "magdump", "status", "reboot", "poweroff", "halt", "exit", "ping", 0 };
+    for (int i = 0; known[i]; i++) if (!strcmp(c, known[i])) {
+        for (int j = 2; j < argc; j++) if (!validname(argv[j])) { fprintf(stderr, "winchester: %s: not a service name\n", argv[j]); return 2; }
+        return client(argc - 1, argv + 1);
+    }
+    fprintf(stderr, "winchester: unknown command '%s'\n", c);
+    w_usage();
+    return 2;
 }
