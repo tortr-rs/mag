@@ -288,6 +288,7 @@ __asm__(".text\n.global sys6\nsys6:\n"
 #define SYS_extattr_get_fd 372
 #define SYS_posix_fallocate 530
 #define SYS_getfsstat 557
+#define SYS_posix_openpt 504
 #define SYS_clock_settime 233
 #define SYS_settimeofday 122
 #define SYS_chamesle_faraday 700
@@ -5443,7 +5444,11 @@ int posix_openpt(int flags)
 #ifdef C_DECLS_ONLY
 ;
 #else
+#ifdef __FreeBSD__
+{ return fail(sys1(SYS_posix_openpt, flags)); }
+#else
 { return open("/dev/ptmx", flags); }
+#endif
 #endif
 int grantpt(int fd)
 #ifdef C_DECLS_ONLY
@@ -5455,11 +5460,27 @@ int unlockpt(int fd)
 #ifdef C_DECLS_ONLY
 ;
 #else
+#ifdef __FreeBSD__
+{ (void)fd; return 0; }
+#else
 { int z = 0; return ioctl(fd, 0x40045431, &z); }
+#endif
 #endif
 char *ptsname(int fd)
 #ifdef C_DECLS_ONLY
 ;
+#else
+#ifdef __FreeBSD__
+{
+    static char buf[32] = "/dev/";      /* Noel names the master after its slave: pts/N */
+    struct { int len; void *buf; } a = { sizeof buf - 6, buf + 5 };
+#ifdef __i386__
+    if (ioctl(fd, 0x80086678 /* FIODGNAME */, &a) < 0) return NULL;
+#else
+    if (ioctl(fd, 0x80106678 /* FIODGNAME */, &a) < 0) return NULL;
+#endif
+    return buf;
+}
 #else
 {
     static char buf[32];
@@ -5468,6 +5489,7 @@ char *ptsname(int fd)
     snprintf(buf, sizeof buf, "/dev/pts/%d", n);
     return buf;
 }
+#endif
 #endif
 
 /* getopt */
