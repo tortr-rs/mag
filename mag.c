@@ -30,6 +30,9 @@
 
 static const char *prog = "mag";
 static const char *root = "";                   /* MAG_ROOT without the trailing slash, "" is / */
+#ifdef __FreeBSD__
+static const char *noel_top = "";               /* Noel: MAG_ROOT itself; root is it plus /compat/linux */
+#endif
 static const char *arch;
 static int dry, force, yes;
 
@@ -5720,6 +5723,39 @@ static int replaces(const struct pkg *p, const char *other)
     return hit;
 }
 
+#ifdef __FreeBSD__
+/*
+ * Noel: a program a Linux package puts in (usr/)(s)bin under /compat/linux
+ * gets a link in /usr/local/bin, so it runs by name; the Linuxulator does the
+ * rest. A name already there is left alone. del takes the links away again.
+ */
+static void noel_shims(const struct list *files, int del)
+{
+    char *dir, *dst, *src, buf[4096];
+    const char *f, *b;
+    ssize_t n;
+    int i;
+
+    if (strncmp(root, noel_top, strlen(noel_top)) || strcmp(root + strlen(noel_top), "/compat/linux")) return;  /* --native */
+    dir = fmt("%s/usr/local/bin", noel_top);
+    if (!del) mkpath(dir, 0755);
+    for (i = 0; i < files->n; i++) {
+        for (f = files->v[i]; *f == '/'; f++)
+            ;
+        b = !strncmp(f, "usr/bin/", 8) ? f + 8 : !strncmp(f, "usr/sbin/", 9) ? f + 9 :
+            !strncmp(f, "bin/", 4) ? f + 4 : !strncmp(f, "sbin/", 5) ? f + 5 : NULL;
+        if (!b || !*b || strchr(b, '/')) continue;
+        dst = fmt("%s/%s", dir, b);
+        src = fmt("/compat/linux/%s", f);
+        if (!del) symlink(src, dst);
+        else if ((n = readlink(dst, buf, sizeof buf - 1)) > 0 && (buf[n] = 0, !strcmp(buf, src))) unlink(dst);
+        free(dst);
+        free(src);
+    }
+    free(dir);
+}
+#endif
+
 static void install_one(struct pkg *p, int explicit, const struct list *planned)
 {
     static const char *const scripts[] = { "pre-install", "post-install", "pre-upgrade", "post-upgrade", "pre-deinstall", "post-deinstall", "trigger" };
@@ -5872,6 +5908,9 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     db_write(p->name, "deps", &deps);
     db_write(p->name, "provides", &pr);
     db_write(p->name, "files", &files);
+#ifdef __FreeBSD__
+    noel_shims(&files, 0);
+#endif
     db_write(p->name, "etcsums", &newsums);
     if ((trig = pkginfo(&ctl, "triggers"))) db_put(p->name, "triggers", trig, strlen(trig), 0644);
     if (p->repl && *p->repl) db_put(p->name, "replaces", p->repl, strlen(p->repl), 0644);
@@ -6350,6 +6389,9 @@ static int cmd_remove(int n, char **names)
             load_owners();
             for (k = 0; k < files.n; k++) if (!shared_with_other(files.v[k], names[i])) push(&mine, xstrdup(files.v[k]));
             delete_files(&mine);
+#ifdef __FreeBSD__
+            noel_shims(&mine, 1);
+#endif
             list_free(&mine);
         }
         script_or_later(names[i], "post-deinstall", v, NULL);
@@ -6532,6 +6574,7 @@ static void usage(void)
          "  -n  only say what would happen    -f  go on when files clash or something needs the package\n"
          "  -y  do not ask before installing or removing\n"
          "\n"
+         "on Noel the repos' packages go to /compat/linux (links in /usr/local/bin); mag --native ... works on / itself\n"
          "/etc/mag/repos has one repo url a line, /etc/mag/keys the public keys they are signed with, /etc/mag/arch\n"
          "which builds to get (written on the first install, the machine's own if it is not there). A line \"crux URL\" is a\n"
          "CRUX port tree, like crux https://crux.nu/ports/crux-3.8/opt; its key, opt.pub, goes in /etc/mag/keys too.\n"
@@ -6577,6 +6620,11 @@ int main(int argc, char **argv)
     if (argc > 1 && (!strcmp(argv[1], "winchester") || !strcmp(argv[1], "svc"))) return winchester_main(argc - 1, argv + 1);
     umask(022); /* a 077 umask under doas left the caches hooks make (mime, fonts) root-only */
     if (r && strcmp(r, "/")) { char *rr = xstrdup(r), *s = rr + strlen(rr); while (s > rr + 1 && s[-1] == '/') *--s = 0; root = rr; }
+#ifdef __FreeBSD__
+    /* Noel: the repos are Linux distros, so their packages live in /compat/linux; --native is / itself */
+    if (i < argc && !strcmp(argv[i], "--native")) i++;
+    else { noel_top = root; root = fmt("%s/compat/linux", root); }
+#endif
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
         const char *o;
         if (!strcmp(argv[i], "--")) { i++; break; }
@@ -6673,7 +6721,12 @@ int main(int argc, char **argv)
 
 #define W_VERSION VERSION
 
-#if (defined(__x86_64__) || defined(__i386__)) && !defined(LIBC)
+#if defined(__FreeBSD__) && !defined(LIBC)
+/* Noel: reboot(howto) and unmount(path, flags) */
+#define W_SYS_reboot 55
+#define W_SYS_umount2 22
+#define W_SYS_getpgid 207
+#elif (defined(__x86_64__) || defined(__i386__)) && !defined(LIBC)
 #ifdef __i386__
 #define W_SYS_reboot 88
 #define W_SYS_umount2 52
@@ -6685,12 +6738,29 @@ int main(int argc, char **argv)
 #endif
 #endif
 static long w_getpgid(pid_t p) { return sys1(W_SYS_getpgid, p); }
+#ifdef __FreeBSD__
+static long w_reboot(long how) { return sys1(W_SYS_reboot, how); }
+static long w_umount_detach(const char *p) { return sys2(W_SYS_umount2, p, 0x80000 /* MNT_FORCE */); }
+#define W_RB_AUTOBOOT 0
+#define W_RB_HALT 0x8
+#define W_RB_POWEROFF 0x4000
+/* Noel: set a sysctl by name, as a number if it reads as one, else as text */
+static int noel_sysctl(const char *k, const char *v)
+{
+    char *end;
+    long n = strtol(v, &end, 0);
+    int i = (int)n;
+    if (*v && !*end) return fail(sys6(SYS___sysctlbyname, (long)k, strlen(k), 0, 0, (long)&i, sizeof i));
+    return fail(sys6(SYS___sysctlbyname, (long)k, strlen(k), 0, 0, (long)v, strlen(v) + 1));
+}
+#else
 static long w_reboot(long how) { return sys4(W_SYS_reboot, 0xfee1dead, 672274793, how, 0); }
 static long w_umount_detach(const char *p) { return sys2(W_SYS_umount2, p, 2 /* MNT_DETACH */); }
 #define W_RB_AUTOBOOT 0x01234567
 #define W_RB_HALT 0xcdef0123
 #define W_RB_POWEROFF 0x4321fedc
 #define W_RB_CAD_OFF 0
+#endif
 #define W_MS_RDONLY 1
 #define W_MS_NOSUID 2
 #define W_MS_NODEV 4
@@ -8708,9 +8778,14 @@ static void sysctl_apply(void)
             int slashes = k[fs] == '/';
             char *p = w_fmt("%s/%s", sys, k);
             if (!slashes) for (char *q = p + strlen(sys) + 1; *q; q++) if (*q == '.') *q = '/';
+#ifdef __FreeBSD__
+            (void)slashes;
+            if (noel_sysctl(k, v) < 0 && !quiet) w_say("sysctl %s: %s", k, strerror(errno));
+#else
             int fd = open(p, O_WRONLY | O_CLOEXEC);
             if (fd < 0 || write(fd, v, strlen(v)) < 0) { if (!quiet) w_say("sysctl %s: %s", k, strerror(errno)); }
             if (fd >= 0) close(fd);
+#endif
             free(p);
         }
         free(t);
@@ -8726,12 +8801,57 @@ static int kernel_single(int argc, char **argv)
     return r;
 }
 
+#ifdef __FreeBSD__
+/*
+ * Noel's boot: the modules, the file systems Linux programs expect (linprocfs
+ * on /proc keeps /proc/PID/stat as winchester reads it), the Linuxulator
+ * under /compat/linux if it is there, and the hardening knobs.
+ */
+static void noel_boot(void)
+{
+    static const char *mods[] = { "tmpfs", "fdescfs", "linprocfs", "linsysfs", "linux_common", "linux64", "linux",
+        "ntsync", "linux_ntsync", "acpi_ibm", "if_iwlwifi", 0 };
+    static const char *hard[][2] = {
+        { "security.bsd.see_other_uids", "0" }, { "security.bsd.see_other_gids", "0" },
+        { "security.bsd.see_jail_proc", "0" }, { "security.bsd.unprivileged_read_msgbuf", "0" },
+        { "security.bsd.unprivileged_proc_debug", "0" }, { "security.bsd.hardlink_check_uid", "1" },
+        { "security.bsd.hardlink_check_gid", "1" }, { "kern.randompid", "1" }, { 0, 0 } };
+    struct stat st;
+    long r;
+    int i;
+
+    for (i = 0; mods[i]; i++)
+        if ((r = sys1(SYS_kldload, mods[i])) < 0 && r != -EEXIST && r != -ENOENT)
+            w_say("kldload %s: %s", mods[i], strerror((int)-r));
+    mnt("linprocfs", "/proc", "linprocfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
+    mnt("linsysfs", "/sys", "linsysfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
+    mnt("fdescfs", "/dev/fd", "fdescfs", 0, 0);
+    mnt("run", "/run", "tmpfs", W_MS_NOSUID, "mode=0755");
+    mnt("tmp", "/tmp", "tmpfs", W_MS_NOSUID, "mode=1777");
+    char *c = rp("/compat/linux");
+    if (stat(c, &st) == 0 && S_ISDIR(st.st_mode)) {
+        mnt("linprocfs", "/compat/linux/proc", "linprocfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
+        mnt("linsysfs", "/compat/linux/sys", "linsysfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
+        mnt("devfs", "/compat/linux/dev", "devfs", W_MS_NOSUID, 0);
+        mnt("fdescfs", "/compat/linux/dev/fd", "fdescfs", 0, "linrdlnk");
+        mnt("shm", "/compat/linux/dev/shm", "tmpfs", W_MS_NOSUID, "mode=1777");
+    }
+    free(c);
+    if (!*R)
+        for (i = 0; hard[i][0]; i++)
+            if (noel_sysctl(hard[i][0], hard[i][1]) < 0) w_say("sysctl %s: %s", hard[i][0], strerror(errno));
+}
+#endif
+
 static void pid1_boot(void)
 {
     umask(022);
     /* the usual PATH for the services and the hooks: the kernel gives none, and an initramfs its own (PATH=/bin) */
     setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
     setsid();
+#ifdef __FreeBSD__
+    noel_boot();
+#else
     mnt("proc", "/proc", "proc", W_MS_NOSUID | W_MS_NODEV | W_MS_NOEXEC, 0);
     mnt("sysfs", "/sys", "sysfs", W_MS_NOSUID | W_MS_NODEV | W_MS_NOEXEC, 0);
     mnt("dev", "/dev", "devtmpfs", W_MS_NOSUID, "mode=0755");
@@ -8741,18 +8861,38 @@ static void pid1_boot(void)
     mnt("tmp", "/tmp", "tmpfs", W_MS_NOSUID | W_MS_NODEV, "mode=1777");
     static const char *ln[][2] = { {"/proc/self/fd", "/dev/fd"}, {"/proc/self/fd/0", "/dev/stdin"}, {"/proc/self/fd/1", "/dev/stdout"}, {"/proc/self/fd/2", "/dev/stderr"} };
     for (int i = 0; i < 4; i++) { char *p = rp("%s", ln[i][1]); symlink(ln[i][0], p); free(p); }
+#endif
     char *p = rp("/run/lock"); mkdir(p, 01777); chmod(p, 01777); free(p);
     if (!*R) {
         int fd = open("/dev/console", O_RDWR | O_NOCTTY | O_CLOEXEC);
         if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); close(fd); }
     }
+#ifndef __FreeBSD__    /* Noel's kernel sends ctrl-alt-del to init as SIGINT already */
     w_reboot(W_RB_CAD_OFF);   /* ctrl-alt-del: SIGINT to us */
+#endif
     w_say("winchester %s: booting", W_VERSION);
     set_hostname();
     run_hook("boot", 0);
     sysctl_apply();
 }
 
+#ifdef __FreeBSD__
+/* Noel lists its mounts with getfsstat; the newest last, so walk back */
+static void umount_all(void)
+{
+    static const char *keep[] = { "devfs", "fdescfs", "linprocfs", "linsysfs", "procfs", "tmpfs", 0 };
+    struct statfs *f = w_xcalloc(64 * sizeof *f);
+    int n = fail(sys3(SYS_getfsstat, f, 64 * sizeof *f, 2 /* MNT_NOWAIT */));
+    for (int i = n - 1; i >= 0; i--) {
+        int api = 0;
+        for (int k = 0; keep[k]; k++) if (!strcmp(f[i].f_fstypename, keep[k])) api = 1;
+        if (api || !strcmp(f[i].f_mntonname, "/")) continue;
+        if (*R && strncmp(f[i].f_mntonname, R, strlen(R))) continue;
+        if (w_umount_detach(f[i].f_mntonname) < 0) w_say("umount %s failed", f[i].f_mntonname);
+    }
+    free(f);
+}
+#else
 static void umount_all(void)
 {
     char *t = readfile("/proc/self/mounts");
@@ -8781,6 +8921,7 @@ static void umount_all(void)
         if (w_umount_detach(m.v[i]) < 0) w_say("umount %s failed", m.v[i]);
     sv_free(&m);
 }
+#endif
 
 static void reap_for(long ms)
 {
@@ -8965,8 +9106,13 @@ static int daemon_main(int argc, char **argv, int start_enabled)
             if (fd < 0) break;
             if (nC >= 64 || nW >= 60) { close(fd); continue; }
             struct conn *c = w_xcalloc(sizeof *c); c->fd = fd; c->uid = (uid_t)-1;
+#ifdef __FreeBSD__
+            struct { unsigned version; uid_t uid; short ngroups; gid_t groups[16]; long pid; } cr; socklen_t cl = sizeof cr;
+            if (getsockopt(fd, 0 /* SOL_LOCAL */, 1 /* LOCAL_PEERCRED */, &cr, &cl) == 0) c->uid = cr.uid;
+#else
             struct { int pid; uid_t uid; gid_t gid; } cr; socklen_t cl = sizeof cr;
             if (getsockopt(fd, SOL_SOCKET, W_SO_PEERCRED, &cr, &cl) == 0) c->uid = cr.uid;
+#endif
             C[nC++] = c;
         }
         for (int i = 0; i < nC; i++) {
