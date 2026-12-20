@@ -8810,7 +8810,7 @@ static int kernel_single(int argc, char **argv)
  */
 static void noel_boot(void)
 {
-    static const char *mods[] = { "fdescfs", "mqueuefs", "linprocfs", "linsysfs", "linux_common", "linux64", "linux",
+    static const char *mods[] = { "fdescfs", "linprocfs", "linsysfs", "linux_common", "linux64", "linux",
         "ntsync", "linux_ntsync", "acpi_ibm", "if_iwlwifi", 0 };
     static const char *hard[][2] = {
         { "security.bsd.see_other_uids", "0" }, { "security.bsd.see_other_gids", "0" },
@@ -8821,6 +8821,8 @@ static void noel_boot(void)
     long r;
     int i;
 
+    /* the root as rw: the kernel may have mounted it read-only */
+    if (!*R && mount("", "/", "", W_MS_REMOUNT, "") < 0) w_say("remount / rw: %s", strerror(errno));
     for (i = 0; mods[i]; i++)
         if ((r = sys1(SYS_kldload, mods[i])) < 0 && r != -EEXIST && r != -ENOENT)
             w_say("kldload %s: %s", mods[i], strerror((int)-r));

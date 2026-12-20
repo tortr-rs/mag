@@ -1238,7 +1238,11 @@ __attribute__((noreturn)) void _exit(int code)
 #define UTIME_OMIT ((1L << 30) - 2L)
 #endif
 struct timespec { long tv_sec, tv_nsec; };
+#ifdef __FreeBSD__
+struct utsname { char sysname[256], nodename[256], release[256], version[256], machine[256], domainname[256]; };
+#else
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+#endif
 #ifdef __FreeBSD__
 struct statfs {
     unsigned int f_version, f_type;
