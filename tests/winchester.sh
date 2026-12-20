@@ -306,7 +306,16 @@ start() {
 	default_start
 }
 EOF
-chmod +x "$T/etc/init.d/oa" "$T/etc/init.d/ob" "$T/etc/init.d/oc" "$T/etc/init.d/od"
+# like eudev's udev: no start(), the command chosen in start_pre
+cat >"$T/etc/init.d/oe" <<EOF
+#!/sbin/openrc-run
+command_args=oe
+command_background=yes
+start_pre() {
+	command=$S
+}
+EOF
+chmod +x "$T/etc/init.d/oa" "$T/etc/init.d/ob" "$T/etc/init.d/oc" "$T/etc/init.d/od" "$T/etc/init.d/oe"
 
 # ---------------------------------------------------------------- offline: parsing
 
@@ -558,6 +567,15 @@ odp=$(pidof_svc od)
 w cease od >/dev/null
 sleep 0.2
 [ -n "$odp" ] && kill -0 "$odp" 2>/dev/null && no "  and stops it" || ok "  and stops it"
+clear_ev
+w fire oe >/dev/null
+check "openrc: the command start_pre sets" "running" "$(state oe)"
+waitfile "$T/ev" && has "  is started" "start:oe" "$(events)"
+oep=$(pidof_svc oe)
+[ -n "$oep" ] && kill -0 "$oep" 2>/dev/null && ok "  and tracked" || no "  and tracked" "$(w status oe)"
+w cease oe >/dev/null
+sleep 0.2
+[ -n "$oep" ] && kill -0 "$oep" 2>/dev/null && no "  and stopped" || ok "  and stopped"
 
 # ---- across formats
 clear_ev
@@ -646,6 +664,15 @@ EOF
 	has "pid1: says powering off" "powering off" "$(cat "$T/pid1.log")"
 else
 	echo "skip PID 1 tests: unshare -Upfrmu not allowed here"
+fi
+
+# arch-chroot runs what it is given as PID 1 of a new PID namespace: a command there is a command, not a boot
+if unshare -Urfp true 2>/dev/null; then
+	mkdir -p "$T/ac/etc/init.d"; printf '#!/sbin/openrc-run\ncommand=/bin/true\n' >"$T/ac/etc/init.d/acs"
+	out=$(unshare -Urfp env WINCHESTER_ROOT="$T/ac" timeout 10 "$T/sbin/svc" chamber acs 2>&1)
+	check "PID 1 in arch-chroot: svc chamber is a command" "acs: chambered" "$out"
+	out=$(unshare -Urfp timeout 10 "$MAG" --version 2>&1)
+	has "PID 1 in arch-chroot: mag --version is mag" "mag " "$out"
 fi
 
 [ -n "$VERBOSE" ] && { echo "--- daemon log"; cat "$T/daemon.log"; }

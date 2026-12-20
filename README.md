@@ -85,10 +85,13 @@ halt, USR2 to power off: the services stop in reverse order, `/etc/winchester/sh
 gets TERM and KILL, the disks are unmounted and / goes read-only. With nothing chambered, or `single` on the kernel
 line, it gives a shell on the console. Called as `init` when it is not PID 1, it only takes `init 0` and `init 6`.
 
-The mag package brings `/usr/bin/winchester` and `/usr/bin/svc`; `/sbin/init` becomes mag only with the
-winchester-init package (`mag -f install winchester-init`, `-f` because the old init's package owns the file), which
-remembers the old `/sbin/init` and puts it back when it is removed. `init=/usr/bin/winchester` on the kernel line
-tries it for one boot.
+The mag package brings `/usr/bin/winchester` and `/usr/bin/svc`; `/sbin/init` is mag with the winchester-init package,
+which the Chamesle ISO and new installs have. It replaces the package that owned `/sbin/init` (apk's `replaces`: that
+one's upgrades leave the file alone), remembers the old init and puts it back when it is removed, and brings the boot
+and shutdown hooks, con on the consoles and `winchester-adopt`, which chambers what OpenRC's runlevels start.
+`init=/usr/bin/winchester` on the kernel line tries it for one boot. As PID 1 it gives every service the usual `PATH`,
+whatever the initramfs left, and an OpenRC script's helpers (`mountinfo`, `fstabinfo`...) are found in OpenRC's
+`libexec/rc/bin`.
 
     tests/winchester.sh      winchester's tests: all four formats, dependency order, fire, cease, reload, magdump,
                              crash restarts, and PID 1 inside unshare -Upfrmu

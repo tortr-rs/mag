@@ -26,7 +26,7 @@
 #include <sys/wait.h>
 #endif
 
-#define VERSION "0.9"
+#define VERSION "0.9.1"
 
 static const char *prog = "mag";
 static const char *root = "";                   /* MAG_ROOT without the trailing slash, "" is / */
@@ -1928,7 +1928,7 @@ static int ed25519_ok(const unsigned char *sig, const unsigned char *pk, const c
 
 /* ---- the repos ---- */
 
-struct pkg { char *name, *ver, *desc, *csum, *deps, *prov, *size, *isize, *iif, *file, *sig, *mdeps, *base, *recipe, *urls; int prio, repo; };
+struct pkg { char *name, *ver, *desc, *csum, *deps, *prov, *repl, *size, *isize, *iif, *file, *sig, *mdeps, *base, *recipe, *urls; int prio, repo; };
 struct prov { char *key, *ver; struct pkg *p; };
 
 static struct pkg *pkgs;
@@ -2305,6 +2305,7 @@ static void parse_index(char *t, int repo)
         case 'C': p.csum = line + 2; break;
         case 'D': p.deps = line + 2; break;
         case 'p': p.prov = line + 2; break;
+        case 'r': p.repl = line + 2; break;
         case 'S': p.size = line + 2; break;
         case 'I': p.isize = line + 2; break;
         case 'i': p.iif = line + 2; break;
@@ -2763,6 +2764,43 @@ static void load_owners(void)
         free(f.v);
     }
     if (nowners) qsort(owners, nowners, sizeof *owners, cmp_owner);
+}
+
+/* owned by a package besides NAME too: the owner table is sorted, so look at the run of entries for PATH */
+static int shared_with_other(const char *path, const char *name)
+{
+    int lo = 0, hi = nowners - 1, i;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, c = strcmp(path, owners[mid].path);
+        if (!c) {
+            for (i = mid; i >= 0 && !strcmp(owners[i].path, path); i--) if (strcmp(owners[i].pkg, name)) return 1;
+            for (i = mid + 1; i < nowners && !strcmp(owners[i].path, path); i++) if (strcmp(owners[i].pkg, name)) return 1;
+            return 0;
+        }
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return 0;
+}
+
+/* PATH is NAME's and also a package's that replaces NAME (apk's r:, winchester-init's of Artix's base): that one's */
+static int taken_from(const char *path, const char *name)
+{
+    int lo = 0, hi = nowners - 1, i, hit = 0;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, c = strcmp(path, owners[mid].path);
+        if (c) { if (c < 0) hi = mid - 1; else lo = mid + 1; continue; }
+        while (mid > 0 && !strcmp(owners[mid - 1].path, path)) mid--;
+        for (i = mid; !hit && i < nowners && !strcmp(owners[i].path, path); i++) {
+            char *r;
+            struct list w;
+            if (!strcmp(owners[i].pkg, name) || !(r = db_get(owners[i].pkg, "replaces"))) continue;
+            w = words(r);
+            hit = has(&w, name);
+            list_free(&w); free(r);
+        }
+        break;
+    }
+    return hit;
 }
 
 static const char *owner_of(const char *path)
@@ -5686,7 +5724,7 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
 {
     static const char *const scripts[] = { "pre-install", "post-install", "pre-upgrade", "post-upgrade", "pre-deinstall", "post-deinstall", "trigger" };
     char *file = pkg_file(p), *stage = fmt("%s/var/tmp/mag/%s", root, p->name), *oldver = db_get(p->name, "version"), *trig;
-    struct list files = { 0 }, dirs = { 0 }, old, gone = { 0 }, deps = { 0 }, w, v = { 0 }, pr = { 0 }, sums, newsums = { 0 }, takes = { 0 };
+    struct list files = { 0 }, dirs = { 0 }, old, gone = { 0 }, deps = { 0 }, w, v = { 0 }, pr = { 0 }, sums, newsums = { 0 }, takes = { 0 }, kept = { 0 };
     struct tar ctl;
     int i, bad = 0, port = BUILT(kinds[p->repo]);
     int (*un)(const struct pkg *, const char *, const char *, struct tar *) = kinds[p->repo] == PACMAN ? pac_unpack : kinds[p->repo] == DEB ? deb_unpack
@@ -5716,6 +5754,16 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
         struct stat st;
         const char *o = owner_of(files.v[i]);
         char *full = fmt("%s/%s", root, files.v[i]);
+        /* a file a package that replaces this one has taken (winchester-init's /usr/bin/init, Artix's base's): it
+         * stays that one's, or upgrading this would undo it */
+        if (o && taken_from(files.v[i], p->name)) { push(&kept, xstrdup(files.v[i])); free(full); continue; }
+        /* a file of a package this one replaces: written over, and both have it */
+        if (o && strcmp(o, p->name) && p->repl && !has(planned, o)) {
+            struct list w = words(p->repl);
+            int r = has(&w, o);
+            list_free(&w);
+            if (r) { free(full); continue; }
+        }
         /* a package upgraded in the same run may be letting go of the file, as chamesle-base did of /sbin/service */
         if (o && strcmp(o, p->name) && !has(planned, o) && (has(&takes, o) || (kinds[p->repo] == APK && replaces(p, o)))) { if (!has(&takes, o)) push(&takes, xstrdup(o)); }
         else if (o && strcmp(o, p->name) && !has(planned, o)) { if (bad < 5) say("%s wants /%s, which %s has", p->name, files.v[i], o); bad++; }
@@ -5760,8 +5808,10 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
         free(from); free(to);
     }
     for (i = 0; i < files.n; i++) {
-        char *from = fmt("%s/%s", stage, files.v[i]), *to = fmt("%s/%s", root, files.v[i]), *slash;
+        char *from, *to, *slash;
         struct stat st;
+        if (has(&kept, files.v[i])) { say("keeping /%s, which a package that replaces %s has", files.v[i], p->name); continue; }
+        from = fmt("%s/%s", stage, files.v[i]); to = fmt("%s/%s", root, files.v[i]);
         mkparent(to);
         if (lstat(from, &st) < 0) die("cannot stat %s", from);
         owner_here(files.v[i], &st);
@@ -5824,6 +5874,8 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     db_write(p->name, "files", &files);
     db_write(p->name, "etcsums", &newsums);
     if ((trig = pkginfo(&ctl, "triggers"))) db_put(p->name, "triggers", trig, strlen(trig), 0644);
+    if (p->repl && *p->repl) db_put(p->name, "replaces", p->repl, strlen(p->repl), 0644);
+    else { char *d = dbdir(p->name), *f = fmt("%s/replaces", d); unlink(f); free(d); free(f); }
     if (explicit) db_put(p->name, "explicit", "", 0, 0644);
     if (OTHER(kinds[p->repo])) db_put(p->name, "foreign", kind_name[kinds[p->repo]], strlen(kind_name[kinds[p->repo]]), 0644);
     else { char *d = dbdir(p->name), *f = fmt("%s/foreign", d); unlink(f); free(d); free(f); }
@@ -5841,7 +5893,7 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
         printf("==> %s replaced %s\n", p->name, takes.v[i]);
         list_free(&qf); list_free(&left); free(d);
     }
-    list_free(&takes);
+    list_free(&takes); list_free(&kept);
     if (oldver) script_or_later(p->name, "post-upgrade", p->ver, oldver);
     else script_or_later(p->name, "post-install", p->ver, NULL);
     printf("==> installed %s %s%s%s\n", p->name, p->ver, oldver ? ", was " : "", oldver ? oldver : "");
@@ -6292,7 +6344,14 @@ static int cmd_remove(int n, char **names)
         if (dry) { printf("would remove %s (%d files)\n", names[i], files.n); continue; }
         v = db_get(names[i], "version");
         script_or_later(names[i], "pre-deinstall", v, NULL);
-        delete_files(&files);
+        {   /* what another package owns too stays: base's /usr/bin/init when winchester-init goes */
+            struct list mine = { 0 };
+            int k;
+            load_owners();
+            for (k = 0; k < files.n; k++) if (!shared_with_other(files.v[k], names[i])) push(&mine, xstrdup(files.v[k]));
+            delete_files(&mine);
+            list_free(&mine);
+        }
         script_or_later(names[i], "post-deinstall", v, NULL);
         nwaiting = 0;
         d = dbdir(names[i]);
@@ -6512,7 +6571,9 @@ int main(int argc, char **argv)
 {
     const char *r = getenv("MAG_ROOT");
     int i = 1, rc;
-    if (getpid() == 1 || called(argv[0], "init") || called(argv[0], "winchester") || called(argv[0], "svc")) return winchester_main(argc, argv);
+    /* PID 1 alone is not a boot: arch-chroot and unshare --pid make anything PID 1, mag install included.
+     * mag boots as init, as winchester or svc (which then look at their command), or as plain mag with no command */
+    if (called(argv[0], "init") || called(argv[0], "winchester") || called(argv[0], "svc") || (getpid() == 1 && argc < 2)) return winchester_main(argc, argv);
     if (argc > 1 && (!strcmp(argv[1], "winchester") || !strcmp(argv[1], "svc"))) return winchester_main(argc - 1, argv + 1);
     umask(022); /* a 077 umask under doas left the caches hooks make (mime, fonts) root-only */
     if (r && strcmp(r, "/")) { char *rr = xstrdup(r), *s = rr + strlen(rr); while (s > rr + 1 && s[-1] == '/') *--s = 0; root = rr; }
@@ -6660,6 +6721,8 @@ static const char RC_PRELUDE[] =
     "RC_RUNLEVEL=default RC_UNAME=Linux RC_GOT_FUNCTIONS=yes RC_LIBEXECDIR=/usr/lib/rc\n"
     "export RC_SVCNAME SVCNAME RC_SERVICE RC_CMD RC_RUNLEVEL RC_UNAME\n"
     "__wch_state=$__wch_root/run/winchester/state/$1\n"
+    /* OpenRC's helper programs (mountinfo, fstabinfo, ewaitfile...), behind everything: the functions here win */
+    "for __wch_d in /usr/libexec/rc/bin /lib/rc/bin /usr/lib/rc/bin; do [ -d \"$__wch_root$__wch_d\" ] && PATH=$PATH:$__wch_root$__wch_d; done\n"
     "ebegin() { printf ' * %s ...\\n' \"$*\" >&2; }\n"
     "eend() { __wch_r=${1:-0}; [ $# -gt 0 ] && shift; if [ \"$__wch_r\" != 0 ] && [ $# -gt 0 ]; then printf ' * %s\\n' \"$*\" >&2; fi; return \"$__wch_r\"; }\n"
     "ewend() { eend \"$@\"; }\n"
@@ -6738,6 +6801,7 @@ static const char RC_PRELUDE[] =
     "\t( __wch_main )\n"
     "}\n"
     "default_stop() { :; }\n"
+    "__wch_late() { [ -n \"$command\" ] || start_pre >/dev/null 2>&1; [ -n \"$command\" ] || return 0; default_start; }\n"
     "need() { for __wch_a; do printf 'need %s\\036' \"$__wch_a\" >&9; done; }\n"
     "use() { for __wch_a; do printf 'use %s\\036' \"$__wch_a\" >&9; done; }\n"
     "want() { for __wch_a; do printf 'want %s\\036' \"$__wch_a\" >&9; done; }\n"
@@ -7355,6 +7419,11 @@ static int parse_openrc(struct svc *s, struct w_def *d, char **why)
     int custom_start = has_fn(text, "start"), custom_stop = has_fn(text, "stop");
     if (has_fn(text, "start_pre")) cv_add(&d->pre, "start_pre", CF_RCFN | CF_ROOT);
     if (custom_start) { d->kind = K_SCRIPTED; cv_add(&d->start, "start", CF_RCFN | CF_ROOT); }
+    else if (!command && has_fn(text, "start_pre")) {
+        /* the command is set by start_pre (eudev's udev): OpenRC's default start then runs it. a step is a shell of
+         * its own, so this one asks start_pre for the command again */
+        d->kind = K_SCRIPTED; cv_add(&d->start, "__wch_late", CF_RCFN | CF_ROOT);
+    }
     else if (!command) d->kind = K_SCRIPTED;   /* nothing to run: a virtual service, up once start_pre says so */
     else {
         d->kind = (supervisor && !strcmp(supervisor, "supervise-daemon")) || w_yes(background) ? K_PROCESS : K_FORKING;
@@ -8660,6 +8729,8 @@ static int kernel_single(int argc, char **argv)
 static void pid1_boot(void)
 {
     umask(022);
+    /* the usual PATH for the services and the hooks: the kernel gives none, and an initramfs its own (PATH=/bin) */
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
     setsid();
     mnt("proc", "/proc", "proc", W_MS_NOSUID | W_MS_NODEV | W_MS_NOEXEC, 0);
     mnt("sysfs", "/sys", "sysfs", W_MS_NOSUID | W_MS_NODEV | W_MS_NOEXEC, 0);
@@ -9085,6 +9156,15 @@ static void w_usage(void)
           "env: WINCHESTER_ROOT (path prefix), WINCHESTER_SOCK (control socket), WINCHESTER_SH (shell for OpenRC)\n", stderr);
 }
 
+static int cli_command(const char *c)
+{
+    static const char *const cmds[] = { "fire", "start", "cease", "stop", "reload", "restart", "magdump", "chamber", "enable",
+        "unchamber", "disable", "status", "list", "logs", "log", "show", "help", "-h", "--help", "version", "--version",
+        "reboot", "poweroff", "halt", "exit", "--standalone", 0 };
+    for (int i = 0; cmds[i]; i++) if (!strcmp(c, cmds[i])) return 1;
+    return 0;
+}
+
 static int winchester_main(int argc, char **argv)
 {
     const char *e;
@@ -9094,7 +9174,8 @@ static int winchester_main(int argc, char **argv)
     const char *base = strrchr(argv[0], '/'); base = base ? base + 1 : argv[0];
     w_now = mono();
     mypid = getpid();
-    if (mypid == 1 || (argc > 1 && !strcmp(argv[1], "--pid1"))) { pid1 = 1; return daemon_main(argc, argv, 1); }
+    /* PID 1 boots, unless it was given one of the commands: svc chamber in arch-chroot is PID 1 too */
+    if ((mypid == 1 && !(argc > 1 && cli_command(argv[1]))) || (argc > 1 && !strcmp(argv[1], "--pid1"))) { pid1 = 1; return daemon_main(argc, argv, 1); }
     if (!strcmp(base, "init")) {
         /* not PID 1: mounting over /run and /tmp of a running system would wreck it, so init here is telinit */
         static char *tel[] = { 0, 0 };
