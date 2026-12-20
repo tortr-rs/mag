@@ -8826,6 +8826,15 @@ static void noel_boot(void)
     for (i = 0; mods[i]; i++)
         if ((r = sys1(SYS_kldload, mods[i])) < 0 && r != -EEXIST && r != -ENOENT)
             w_say("kldload %s: %s", mods[i], strerror((int)-r));
+    /* and what /etc/winchester/modules lists, a name a line: i915kms, nvidia-drm, ... */
+    char *mf = rp("/etc/winchester/modules"), *list = readfile(mf);
+    free(mf);
+    for (char *l = list ? strtok(list, "\n") : 0; l; l = strtok(0, "\n")) {
+        char *m = w_trim(l);
+        if (!*m || *m == '#') continue;
+        if ((r = sys1(SYS_kldload, m)) < 0 && r != -EEXIST) w_say("kldload %s: %s", m, strerror((int)-r));
+    }
+    free(list);
     mnt("linprocfs", "/proc", "linprocfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
     mnt("linsysfs", "/sys", "linsysfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
     mnt("fdescfs", "/dev/fd", "fdescfs", 0, 0);
