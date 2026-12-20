@@ -8851,6 +8851,11 @@ static void pid1_boot(void)
     setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
     setsid();
 #ifdef __FreeBSD__
+    if (!*R) {          /* Noel's kernel has devfs on /dev already: the console first, so we see what fails */
+        int fd = open("/dev/console", O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); close(fd); }
+    }
+    w_say("winchester %s: Noel: modules and file systems", W_VERSION);
     noel_boot();
 #else
     mnt("proc", "/proc", "proc", W_MS_NOSUID | W_MS_NODEV | W_MS_NOEXEC, 0);

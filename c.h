@@ -3416,7 +3416,12 @@ __asm__(".text\n.global _start\n_start:\n xor %ebp,%ebp\n mov %esp,%eax\n and $-
 #endif
 #else
 #ifndef C_DECLS_ONLY
+#ifdef __FreeBSD__
+/* Noel hands over argc's address in rdi; rsp is only near it, aligned to 16 plus 8 */
+__asm__(".text\n.global _start\n_start:\n xor %rbp,%rbp\n and $-16,%rsp\n call c_start\n hlt\n");
+#else
 __asm__(".text\n.global _start\n_start:\n xor %rbp,%rbp\n mov %rsp,%rdi\n and $-16,%rsp\n call c_start\n hlt\n");
+#endif
 #endif
 #endif
 #endif
