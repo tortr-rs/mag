@@ -765,6 +765,8 @@ int mount(const char *src, const char *dst, const char *type, unsigned long flag
     iov[n++].base = "fstype"; iov[n++].base = type;
     iov[n++].base = "fspath"; iov[n++].base = dst;
     if (src && *src) { iov[n++].base = "from"; iov[n++].base = src; }
+    /* an update keeps the old options unless told: ro or rw, said out loud */
+    if (flags & 32) { iov[n++].base = flags & 1 ? "ro" : "rw"; iov[n++].base = ""; }
     for (i = 0; data && i < 511 && ((const char *)data)[i]; i++)
         opts[i] = ((const char *)data)[i];
     opts[data ? i : 0] = 0;
