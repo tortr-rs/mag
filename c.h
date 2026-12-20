@@ -703,11 +703,11 @@ off_t lseek(int fd, off_t off, int whence)
 { return fail(sys3(SYS_lseek, fd, off, whence)); }
 #endif
 #endif
-int ioctl(int fd, unsigned long req, void *arg)
+int ioctl(int fd, unsigned long req, ...)
 #ifdef C_DECLS_ONLY
 ;
 #else
-{ return fail(sys3(SYS_ioctl, fd, req, arg)); }
+{ va_list ap; long arg; va_start(ap, req); arg = va_arg(ap, long); va_end(ap); return fail(sys3(SYS_ioctl, fd, req, arg)); }
 #endif
 int mprotect(void *p, size_t n, int prot)
 #ifdef C_DECLS_ONLY
@@ -1035,6 +1035,7 @@ int fstat(int fd, struct stat *st)
 /* ---- the terminal ---- */
 #ifdef __FreeBSD__
 struct termios { unsigned int c_iflag, c_oflag, c_cflag, c_lflag; unsigned char c_cc[20]; unsigned int c_ispeed, c_ospeed; };
+#define IUTF8 0x4000
 #else
 struct termios { unsigned int c_iflag, c_oflag, c_cflag, c_lflag; unsigned char c_line, c_cc[19]; };
 #endif
