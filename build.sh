@@ -1,9 +1,21 @@
 #!/bin/sh
-# builds mag with clang and lld on c.h, no libc under it
+# builds mag for Noel with clang and lld, on c.h:
+#   ./build.sh          mag for amd64          ./build.sh i386    mag for i386 (the T60)
+#   ./build.sh efi      BOOTX64.EFI and BOOTIA32.EFI, mag-boot (mag.c -DMAG_EFI)
 set -e
 cd "$(dirname "$0")"
-[ "$1" = 32 ] && M32="-m32 -msse2"   # ./build.sh 32: one i386 binary, runs on 32 and 64-bit x86
-${CC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-deprecated-non-prototype -Wno-unused-parameter -Wno-empty-body \
-    $M32 -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables \
-    -fno-pie -ffunction-sections -fdata-sections -fuse-ld=lld -Wl,--gc-sections -Wl,-s -Wl,-z,norelro \
-    -o mag mag.c
+CC=${CC:-clang}
+if [ "$1" = efi ]; then
+    for t in x86_64:BOOTX64 i686:BOOTIA32; do
+        $CC --target=${t%%:*}-unknown-windows -DMAG_EFI -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter \
+            -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar -mno-red-zone -mno-stack-arg-probe \
+            -nostdlib -fuse-ld=lld -Wl,-entry:efi_main -Wl,-subsystem:efi_application -o ${t##*:}.EFI mag.c
+    done
+    exit
+fi
+arch=x86_64
+[ "$1" = i386 ] && arch=i386
+$CC --target=$arch-unknown-freebsd15.0 -std=gnu11 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-deprecated-non-prototype \
+    -Wno-unused-parameter -Wno-empty-body -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fno-pie -ffunction-sections -fdata-sections -fuse-ld=lld -Wl,--gc-sections -Wl,-s \
+    -Wl,-z,norelro -o mag mag.c

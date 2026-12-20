@@ -1,6 +1,7 @@
 /* mag: the package manager, one C file on c.h. it installs prebuilt packages from apk repos, and builds
  * CRUX ports: the repos are listed in /etc/mag/repos, their keys are in /etc/mag/keys. it does its own gzip,
  * tar, rsa and ed25519, so all it needs from the system is a download command, and bash for ports */
+#ifndef MAG_EFI     /* -DMAG_EFI builds only mag-boot, at the end */
 #if (defined(__x86_64__) || defined(__i386__)) && !defined(LIBC)
 #include "c.h"
 #else
@@ -9352,3 +9353,308 @@ static int winchester_main(int argc, char **argv)
     w_usage();
     return 2;
 }
+#endif /* !MAG_EFI */
+
+/* ================================================================ mag-boot
+ * cc -DMAG_EFI: mag is the UEFI boot loader, BOOTX64.EFI or BOOTIA32.EFI. It
+ * reads /boot/mag.cfg from the partition it was loaded from:
+ *
+ *     set default=0
+ *     set timeout=5
+ *     menuentry "Chamesle t1 (Noel 1.0.0)" {
+ *         chainload /EFI/noel/loader.efi
+ *         options vfs.root.mountfrom=ufs:/dev/gpt/noelroot
+ *     }
+ *
+ * Up and down pick, enter boots, e edits the options, c is the mag-boot>
+ * shell. options go to the image as its load options: loader.efi puts each
+ * a=b into the kernel's environment. kernel PATH (loading Noel's ELF itself)
+ * is read but not done yet.
+ */
+#ifdef MAG_EFI
+#include "efi.h"
+
+#define B_MAX 16
+#define B_LINE 256
+
+struct bentry { char title[80], path[B_LINE], opts[B_LINE]; int kernel; };
+
+static EFI_SYSTEM_TABLE *ST;
+static EFI_BOOT_SERVICES *BS;
+static EFI_HANDLE self;
+static EFI_FILE *vol;
+static struct bentry ent[B_MAX];
+static int nent, bdefault, btimeout = 5;
+
+/* clang calls these for struct copies and clears */
+void *memset(void *d, int c, UINTN n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
+void *memcpy(void *d, const void *s, UINTN n) { unsigned char *p = d; const unsigned char *q = s; while (n--) *p++ = *q++; return d; }
+
+static UINTN b_len(const char *s) { UINTN n = 0; while (s[n]) n++; return n; }
+static int b_eq(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
+static int b_pre(const char *s, const char *p) { while (*p && *s == *p) s++, p++; return !*p; }
+static void b_cpy(char *d, const char *s, UINTN n) { while (n > 1 && *s) *d++ = *s++, n--; *d = 0; }
+static int b_num(const char *s) { int n = 0; while (*s >= '0' && *s <= '9') n = n * 10 + *s++ - '0'; return n; }
+
+/* ASCII to the console's UTF-16, \n as \r\n */
+static void put(const char *s)
+{
+    CHAR16 buf[130];
+    int n = 0;
+
+    for (; *s; s++) {
+        if (*s == '\n') buf[n++] = '\r';
+        buf[n++] = (unsigned char)*s;
+        if (n >= 120 || !s[1]) { buf[n] = 0; ST->ConOut->OutputString(ST->ConOut, buf); n = 0; }
+    }
+}
+
+static void putnum(int v)
+{
+    char b[12], *p = b + 11;
+
+    *p = 0;
+    do *--p = '0' + v % 10; while (v /= 10);
+    put(p);
+}
+
+/* a key, or a zero one after ms milliseconds; ms < 0 waits for ever */
+static EFI_INPUT_KEY getkey(long ms)
+{
+    EFI_INPUT_KEY k;
+
+    for (;;) {
+        if (ST->ConIn->ReadKeyStroke(ST->ConIn, &k) == EFI_SUCCESS) return k;
+        if (ms == 0) { k.ScanCode = k.UnicodeChar = 0; return k; }
+        BS->Stall(10000);
+        if (ms > 0) ms = ms > 10 ? ms - 10 : 0;
+    }
+}
+
+/* /boot/mag.cfg as UEFI wants it: \boot\mag.cfg */
+static void wpath(const char *p, CHAR16 *w)
+{
+    for (; *p; p++) *w++ = *p == '/' ? '\\' : (unsigned char)*p;
+    *w = 0;
+}
+
+static EFI_FILE *b_open(const char *path)
+{
+    CHAR16 w[B_LINE];
+    EFI_FILE *f;
+
+    wpath(*path ? path : "/", w);
+    return vol->Open(vol, &f, w, EFI_FILE_MODE_READ, 0) == EFI_SUCCESS ? f : 0;
+}
+
+/* the whole file with a NUL after it, or 0 */
+static char *b_slurp(const char *path)
+{
+    EFI_FILE *f = b_open(path);
+    UINT64 info[64];
+    UINTN n = sizeof info;
+    char *buf;
+
+    if (!f) return 0;
+    if (f->GetInfo(f, &EFI_FILE_INFO_GUID, &n, info) != EFI_SUCCESS ||
+        (n = ((EFI_FILE_INFO *)info)->FileSize,
+        BS->AllocatePool(EFI_LOADER_DATA, n + 1, (void **)&buf)) != EFI_SUCCESS) { f->Close(f); return 0; }
+    if (f->Read(f, &n, buf) != EFI_SUCCESS) n = 0;
+    buf[n] = 0;
+    f->Close(f);
+    return buf;
+}
+
+static void readcfg(void)
+{
+    char *t = b_slurp("/boot/mag.cfg"), *l, *e, *q;
+    struct bentry *m = 0;
+    UINTN n;
+
+    if (!t) { put("mag-boot: no /boot/mag.cfg\n"); return; }
+    for (l = t; *l; l = e) {
+        for (e = l; *e && *e != '\n'; e++)
+            ;
+        if (*e) *e++ = 0;
+        while (*l == ' ' || *l == '\t') l++;
+        for (n = b_len(l); n && (l[n - 1] == '\r' || l[n - 1] == ' '); n--) l[n - 1] = 0;
+        if (b_pre(l, "set default=")) bdefault = b_num(l + 12);
+        else if (b_pre(l, "set timeout=")) btimeout = b_num(l + 12);
+        else if (b_pre(l, "menuentry ") && nent < B_MAX) {
+            m = &ent[nent++];
+            memset(m, 0, sizeof *m);
+            for (q = l + 10; *q && *q != '"'; q++)
+                ;
+            if (*q) q++;
+            for (n = 0; q[n] && q[n] != '"' && n < sizeof m->title - 1; n++) m->title[n] = q[n];
+        } else if (m && b_pre(l, "chainload ")) b_cpy(m->path, l + 10, sizeof m->path);
+        else if (m && b_pre(l, "kernel ")) { b_cpy(m->path, l + 7, sizeof m->path); m->kernel = 1; }
+        else if (m && b_pre(l, "options ")) b_cpy(m->opts, l + 8, sizeof m->opts);
+        else if (*l == '}') m = 0;
+    }
+    BS->FreePool(t);
+}
+
+/* LoadImage wants a device path: the boot partition's, then a file node */
+static EFI_DEVICE_PATH *filepath(EFI_HANDLE dev, const char *path)
+{
+    EFI_DEVICE_PATH *dp, *n, *out;
+    UINTN head, flen = (b_len(path) + 1) * 2;
+    UINT8 *p;
+
+    if (BS->HandleProtocol(dev, &EFI_DEVICE_PATH_GUID, (void **)&dp) != EFI_SUCCESS) return 0;
+    for (n = dp; n->Type != DP_END; n = (EFI_DEVICE_PATH *)((UINT8 *)n + (n->Length[0] | n->Length[1] << 8)))
+        ;
+    head = (UINT8 *)n - (UINT8 *)dp;
+    if (BS->AllocatePool(EFI_LOADER_DATA, head + flen + 8, (void **)&out) != EFI_SUCCESS) return 0;
+    p = (UINT8 *)out;
+    memcpy(p, dp, head);
+    p += head;
+    p[0] = DP_MEDIA; p[1] = DP_FILEPATH; p[2] = (UINT8)(4 + flen); p[3] = (UINT8)((4 + flen) >> 8);
+    wpath(path, (CHAR16 *)(p + 4));
+    p += 4 + flen;
+    p[0] = DP_END; p[1] = 0xff; p[2] = 4; p[3] = 0;
+    return out;
+}
+
+static void boot(struct bentry *m)
+{
+    EFI_LOADED_IMAGE *li, *child;
+    EFI_DEVICE_PATH *dp;
+    EFI_HANDLE h;
+    CHAR16 *o;
+    UINTN i, n = b_len(m->opts);
+
+    if (m->kernel) { put("mag-boot: loading a kernel by itself is not done yet: chainload loader.efi\n"); return; }
+    BS->HandleProtocol(self, &EFI_LOADED_IMAGE_GUID, (void **)&li);
+    if (!(dp = filepath(li->DeviceHandle, m->path)) || BS->LoadImage(0, self, dp, 0, 0, &h) != EFI_SUCCESS) {
+        put("mag-boot: cannot load "); put(m->path); put("\n");
+        return;
+    }
+    if (n && BS->HandleProtocol(h, &EFI_LOADED_IMAGE_GUID, (void **)&child) == EFI_SUCCESS &&
+        BS->AllocatePool(EFI_LOADER_DATA, (n + 1) * 2, (void **)&o) == EFI_SUCCESS) {
+        for (i = 0; i <= n; i++) o[i] = (unsigned char)m->opts[i];
+        child->LoadOptions = o;
+        child->LoadOptionsSize = (UINT32)((n + 1) * 2);
+    }
+    put("booting "); put(m->title); put("\n");
+    BS->StartImage(h, 0, 0);
+    put("mag-boot: "); put(m->path); put(" came back\n");
+}
+
+/* a line from the keyboard into s, shown after prompt; 0 on escape */
+static int readline(const char *prompt, char *s, UINTN cap)
+{
+    EFI_INPUT_KEY k;
+    UINTN n = b_len(s);
+    char c[2] = { 0, 0 };
+
+    put(prompt); put(s);
+    for (;;) {
+        k = getkey(-1);
+        if (k.ScanCode == SCAN_ESC) { put("\n"); return 0; }
+        if (k.UnicodeChar == '\r') { put("\n"); return 1; }
+        if (k.UnicodeChar == 8) { if (n) { s[--n] = 0; put("\b \b"); } continue; }
+        if (k.UnicodeChar >= ' ' && k.UnicodeChar < 127 && n + 1 < cap) {
+            s[n++] = c[0] = (char)k.UnicodeChar;
+            s[n] = 0;
+            put(c);
+        }
+    }
+}
+
+static void ls(const char *dir)
+{
+    EFI_FILE *d = b_open(dir);
+    UINT64 info[64];
+    EFI_FILE_INFO *fi = (EFI_FILE_INFO *)info;
+    char name[128];
+    UINTN n, i;
+
+    if (!d) { put("ls: "); put(dir); put(": not there\n"); return; }
+    for (;;) {
+        n = sizeof info;
+        if (d->Read(d, &n, info) != EFI_SUCCESS || n == 0) break;
+        for (i = 0; fi->FileName[i] && i < sizeof name - 1; i++) name[i] = (char)fi->FileName[i];
+        name[i] = 0;
+        if (b_eq(name, ".") || b_eq(name, "..")) continue;
+        put(name); put(fi->Attribute & EFI_FILE_DIRECTORY ? "/\n" : "\n");
+    }
+    d->Close(d);
+}
+
+static void shell(void)
+{
+    char line[B_LINE], *arg, *t;
+
+    put("mag-boot shell: ls [DIR], cat FILE, boot N, reboot, poweroff, exit\n");
+    for (;;) {
+        line[0] = 0;
+        if (!readline("mag-boot> ", line, sizeof line)) continue;
+        for (arg = line; *arg && *arg != ' '; arg++)
+            ;
+        if (*arg) *arg++ = 0;
+        if (b_eq(line, "ls")) ls(arg);
+        else if (b_eq(line, "cat")) { if ((t = b_slurp(arg))) { put(t); BS->FreePool(t); } else { put("cat: "); put(arg); put(": not there\n"); } }
+        else if (b_eq(line, "boot")) { if (b_num(arg) < nent) boot(&ent[b_num(arg)]); }
+        else if (b_eq(line, "reboot")) ST->RuntimeServices->ResetSystem(EFI_RESET_COLD, 0, 0, 0);
+        else if (b_eq(line, "poweroff")) ST->RuntimeServices->ResetSystem(EFI_RESET_SHUTDOWN, 0, 0, 0);
+        else if (b_eq(line, "exit")) return;
+        else if (*line) { put(line); put(": ls, cat, boot, reboot, poweroff, exit\n"); }
+    }
+}
+
+static void menu(void)
+{
+    EFI_INPUT_KEY k;
+    long left = btimeout * 1000L;
+    int sel = bdefault, i;
+
+    if (btimeout == 0) boot(&ent[sel]);
+    for (;;) {
+        ST->ConOut->ClearScreen(ST->ConOut);
+        put("mag-boot\n\n");
+        for (i = 0; i < nent; i++) {
+            ST->ConOut->SetAttribute(ST->ConOut, i == sel ? EFI_WHITE | EFI_BG_BLUE : EFI_LIGHTGRAY);
+            put(i == sel ? " > " : "   "); put(ent[i].title); put("\n");
+        }
+        ST->ConOut->SetAttribute(ST->ConOut, EFI_LIGHTGRAY);
+        put("\nenter boots, e edits the options, c is a shell\n");
+        if (left > 0) { put("booting in "); putnum((int)(left / 1000)); put("s\n"); }
+        k = getkey(left > 0 ? 1000 : -1);
+        if (!k.ScanCode && !k.UnicodeChar) {
+            if ((left -= 1000) <= 0) boot(&ent[sel]);
+            continue;
+        }
+        left = 0;
+        if (k.ScanCode == SCAN_UP && sel > 0) sel--;
+        else if (k.ScanCode == SCAN_DOWN && sel < nent - 1) sel++;
+        else if (k.UnicodeChar == '\r') boot(&ent[sel]);
+        else if (k.UnicodeChar == 'e') { put("\n"); if (readline("options: ", ent[sel].opts, sizeof ent[sel].opts)) boot(&ent[sel]); }
+        else if (k.UnicodeChar == 'c') { put("\n"); shell(); }
+    }
+}
+
+EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
+{
+    EFI_LOADED_IMAGE *li;
+    EFI_SIMPLE_FILE_SYSTEM *fs;
+
+    ST = st;
+    BS = st->BootServices;
+    self = image;
+    BS->SetWatchdogTimer(0, 0, 0, 0);
+    if (BS->HandleProtocol(image, &EFI_LOADED_IMAGE_GUID, (void **)&li) != EFI_SUCCESS ||
+        BS->HandleProtocol(li->DeviceHandle, &EFI_SIMPLE_FILE_SYSTEM_GUID, (void **)&fs) != EFI_SUCCESS ||
+        fs->OpenVolume(fs, &vol) != EFI_SUCCESS) {
+        put("mag-boot: cannot read the boot partition\n");
+        BS->Stall(5000000);
+        return EFI_LOAD_ERROR;
+    }
+    readcfg();
+    if (bdefault >= nent) bdefault = 0;
+    if (nent) menu();
+    shell();
+    return EFI_SUCCESS;
+}
+#endif /* MAG_EFI */
