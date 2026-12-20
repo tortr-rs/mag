@@ -8867,8 +8867,10 @@ static void pid1_boot(void)
     setsid();
 #ifdef __FreeBSD__
     if (!*R) {          /* Noel's kernel has devfs on /dev already: the console first, so we see what fails */
-        int fd = open("/dev/console", O_RDWR | O_NOCTTY | O_CLOEXEC);
-        if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); close(fd); }
+        int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC), nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        /* no one reads the console: it can be the VT con owns, and its keys are con's */
+        if (nul >= 0) { dup2(nul, 0); close(nul); }
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
     }
     w_say("winchester %s: Noel: modules and file systems", W_VERSION);
     noel_boot();
@@ -8884,10 +8886,12 @@ static void pid1_boot(void)
     for (int i = 0; i < 4; i++) { char *p = rp("%s", ln[i][1]); symlink(ln[i][0], p); free(p); }
 #endif
     char *p = rp("/run/lock"); mkdir(p, 01777); chmod(p, 01777); free(p);
+#ifndef __FreeBSD__
     if (!*R) {
         int fd = open("/dev/console", O_RDWR | O_NOCTTY | O_CLOEXEC);
         if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); close(fd); }
     }
+#endif
 #ifndef __FreeBSD__    /* Noel's kernel sends ctrl-alt-del to init as SIGINT already */
     w_reboot(W_RB_CAD_OFF);   /* ctrl-alt-del: SIGINT to us */
 #endif
