@@ -8810,7 +8810,7 @@ static int kernel_single(int argc, char **argv)
  */
 static void noel_boot(void)
 {
-    static const char *mods[] = { "fdescfs", "nullfs", "linprocfs", "linsysfs", "linux_common", "linux64", "linux",
+    static const char *mods[] = { "fdescfs", "linprocfs", "linsysfs", "linux_common", "linux64", "linux",
         "ntsync", "linux_ntsync", "acpi_ibm", "if_iwlwifi", 0 };
     static const char *hard[][2] = {
         { "security.bsd.see_other_uids", "0" }, { "security.bsd.see_other_gids", "0" },
@@ -8847,10 +8847,6 @@ static void noel_boot(void)
         mnt("devfs", "/compat/linux/dev", "devfs", W_MS_NOSUID, 0);
         mnt("fdescfs", "/compat/linux/dev/fd", "fdescfs", 0, "linrdlnk");
         mnt("shm", "/compat/linux/dev/shm", "tmpfs", W_MS_NOSUID, "mode=1777");
-        /* the same /tmp, /home and /root for Linux programs as for ours */
-        mnt("/tmp", "/compat/linux/tmp", "nullfs", 0, 0);
-        mnt("/home", "/compat/linux/home", "nullfs", 0, 0);
-        mnt("/root", "/compat/linux/root", "nullfs", 0, 0);
     }
     free(c);
     if (!*R)
