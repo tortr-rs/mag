@@ -43,6 +43,23 @@ left alone (the new one comes as `.new`). A package's scripts run inside the roo
 installed yet waits until the end. Every package keeps its file list in `var/lib/mag`, so `remove`, `files`,
 `owns` and `autoremove` need nothing else.
 
+Other systems' repos come after mag's own and never stand in for a dependency: `deb URL SUITE COMPONENT...`
+(Debian, Ubuntu), `rpm URL` (a repomd repo: Fedora, RHEL, openSUSE), `gentoo URL`, `pkgsrc URL`, `freebsd URL`,
+`dragonfly URL` and `openbsd URL`. A `.deb` or `.rpm` installs alone, by name (`deb:NAME` picks the repo) or as a file:
+
+    mag install ./bat.deb
+    mag install ./gh.rpm
+
+Its dependencies are that system's names and its scripts are not run. `.deb` members can be gzip, xz or zstd.
+
+FreeBSD's packages install like a repo of mag's own, with their dependencies, which is what Noel runs natively:
+
+    freebsd https://pkg.freebsd.org/FreeBSD:15:amd64/latest
+
+The packagesite is the index, and each package is checked against its sum there (blake2b-512, or sha256 on older
+sites). The scripts in a package are not run yet. The rest are listed for `search` and `info`; `mag fetch` gets an
+ebuild or a port's Makefile with its distfiles, checked against their sums.
+
 `MAG_ROOT` installs somewhere else than /, `MAG_ARCH` overrides the arch, `MAG_FETCH` is the download command.
 
 winchester
