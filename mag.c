@@ -360,9 +360,10 @@ static size_t unbase64(const char *s, unsigned char *out)
 
 /* ---- gzip ---- */
 
-struct in { int fd; unsigned char buf[65536]; size_t pos, len; off_t off; };
+struct in { int fd; unsigned char buf[65536]; size_t pos, len; off_t off, end; };
 
-static void in_open(struct in *r, int fd, off_t at) { r->fd = fd; r->pos = r->len = 0; r->off = at; lseek(fd, at, SEEK_SET); }
+/* end: ar members stop short of eof */
+static void in_open(struct in *r, int fd, off_t at) { r->fd = fd; r->pos = r->len = 0; r->off = at; r->end = 0; lseek(fd, at, SEEK_SET); }
 static off_t in_tell(const struct in *r) { return r->off + r->pos; }
 static int in_byte(struct in *r)
 {
@@ -370,7 +371,9 @@ static int in_byte(struct in *r)
         ssize_t n;
         r->off += r->len;
         r->pos = 0;
-        n = read(r->fd, r->buf, sizeof r->buf);
+        n = sizeof r->buf;
+        if (r->end && r->end - r->off < n) n = r->end - r->off > 0 ? r->end - r->off : 0;
+        n = n ? read(r->fd, r->buf, n) : 0;
         r->len = n > 0 ? n : 0;
         if (!r->len) return -1;
     }
@@ -1943,9 +1946,9 @@ static int *kinds;
 enum { APK, CRUX, VOID, EXHERBO, PACMAN, AUR, DEB, RPM, GENTOO, PKGSRC, FREEBSD, DFLY, OPENBSD, NKINDS };
 static const char *const kind_name[] = { "", "crux", "void", "exherbo", "pacman", "aur", "deb", "rpm", "gentoo", "pkgsrc", "freebsd", "dragonfly", "openbsd" };
 #define BUILT(k) ((k) == CRUX || (k) == VOID || (k) == EXHERBO || (k) == AUR)
-/* other systems' packages: deb and rpm install alone when asked for by name, the rest is only listed */
-#define OTHER(k) ((k) >= DEB)
-#define LISTED(k) ((k) >= GENTOO)
+/* deb, rpm: alone, by name only. freebsd is a real repo */
+#define OTHER(k) ((k) >= DEB && (k) != FREEBSD)
+#define LISTED(k) ((k) >= GENTOO && (k) != FREEBSD)
 /* pacman's version order once a repo is a pacman one: a machine is one or the other */
 static int alpm_order;
 
@@ -4366,6 +4369,142 @@ out:
     return ok;
 }
 
+/* blake2b-512, rfc 7693 */
+struct b2b { uint64_t h[8], t; unsigned char b[128]; size_t n; };
+
+static const uint64_t b2b_iv[8] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
+};
+
+static uint64_t b2b_ror(uint64_t x, int s) { return x >> s | x << (64 - s); }
+
+static void b2b_blk(struct b2b *c, int last)
+{
+    static const unsigned char sg[12][16] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, { 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+        { 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4 }, { 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8 },
+        { 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13 }, { 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9 },
+        { 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11 }, { 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10 },
+        { 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5 }, { 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0 },
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, { 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+    };
+    uint64_t v[16], m[16];
+    int i, j, r;
+    for (i = 0; i < 16; i++) for (m[i] = 0, j = 7; j >= 0; j--) m[i] = m[i] << 8 | c->b[8 * i + j];
+    for (i = 0; i < 8; i++) { v[i] = c->h[i]; v[i + 8] = b2b_iv[i]; }
+    v[12] ^= c->t;
+    if (last) v[14] = ~v[14];
+    for (r = 0; r < 12; r++) {
+        static const unsigned char g[8][4] = { { 0, 4, 8, 12 }, { 1, 5, 9, 13 }, { 2, 6, 10, 14 }, { 3, 7, 11, 15 },
+            { 0, 5, 10, 15 }, { 1, 6, 11, 12 }, { 2, 7, 8, 13 }, { 3, 4, 9, 14 } };
+        for (i = 0; i < 8; i++) {
+            int a = g[i][0], b = g[i][1], cc = g[i][2], d = g[i][3];
+            v[a] += v[b] + m[sg[r][2 * i]]; v[d] = b2b_ror(v[d] ^ v[a], 32);
+            v[cc] += v[d]; v[b] = b2b_ror(v[b] ^ v[cc], 24);
+            v[a] += v[b] + m[sg[r][2 * i + 1]]; v[d] = b2b_ror(v[d] ^ v[a], 16);
+            v[cc] += v[d]; v[b] = b2b_ror(v[b] ^ v[cc], 63);
+        }
+    }
+    for (i = 0; i < 8; i++) c->h[i] ^= v[i] ^ v[i + 8];
+}
+
+static void b2b_init(struct b2b *c)
+{
+    memcpy(c->h, b2b_iv, sizeof b2b_iv);
+    c->h[0] ^= 0x01010000 ^ 64;
+    c->t = 0; c->n = 0;
+}
+
+static void b2b_add(struct b2b *c, const unsigned char *p, size_t n)
+{
+    while (n--) {
+        if (c->n == 128) { c->t += 128; b2b_blk(c, 0); c->n = 0; }
+        c->b[c->n++] = *p++;
+    }
+}
+
+static void b2b_end(struct b2b *c, unsigned char out[64])
+{
+    int i;
+    c->t += c->n;
+    memset(c->b + c->n, 0, 128 - c->n);
+    b2b_blk(c, 1);
+    for (i = 0; i < 64; i++) out[i] = c->h[i / 8] >> (8 * (i % 8));
+}
+
+/* pkg's base32, low bits first */
+static char *pkg_b32(const unsigned char *in, int n)
+{
+    static const char b32[] = "ybndrfg8ejkmcpqxot1uwisza345h769";
+    char *o = xmalloc(n * 8 / 5 + 2), *s = o;
+    int i, rem = -1, x;
+    for (i = 0; i < n; i++)
+        switch (i % 5) {
+        case 0: x = in[i]; rem = in[i] >> 5; *s++ = b32[x & 31]; break;
+        case 1: x = rem | in[i] << 3; *s++ = b32[x & 31]; *s++ = b32[x >> 5 & 31]; rem = x >> 10; break;
+        case 2: x = rem | in[i] << 1; *s++ = b32[x & 31]; rem = x >> 5; break;
+        case 3: x = rem | in[i] << 4; *s++ = b32[x & 31]; *s++ = b32[x >> 5 & 31]; rem = x >> 10 & 3; break;
+        case 4: x = rem | in[i] << 2; *s++ = b32[x & 31]; *s++ = b32[x >> 5 & 31]; rem = -1; break;
+        }
+    if (rem >= 0) *s++ = b32[rem];
+    *s = 0;
+    return o;
+}
+
+/* "2$" b32 blake2b, "1$" or bare hex sha256 */
+static int bsd_sum_ok(const char *file, const char *want)
+{
+    unsigned char buf[65536], d[64];
+    struct b2b c;
+    char *got;
+    ssize_t n;
+    int fd, ok;
+    if (!want) return 0;
+    if (strncmp(want, "2$", 2)) {
+        char *sum = sha256_file(file);
+        ok = sum && !strcmp(sum, want + (strncmp(want, "1$", 2) ? 0 : 2));
+        free(sum);
+        return ok;
+    }
+    if ((fd = open(file, O_RDONLY)) < 0) return 0;
+    b2b_init(&c);
+    while ((n = read(fd, buf, sizeof buf)) > 0) b2b_add(&c, buf, n);
+    close(fd);
+    if (n < 0) return 0;
+    b2b_end(&c, d);
+    got = pkg_b32(d, 64);
+    ok = !strcmp(got, want + 2);
+    free(got);
+    return ok;
+}
+
+static int bsd_unpack(const struct pkg *p, const char *file, const char *stage, struct tar *ctl)
+{
+    static const char *const meta[] = { "+COMPACT_MANIFEST", "+MANIFEST", "+MTREE_DIRS", "+DISPLAY" };
+    char *f;
+    struct in *r;
+    struct tar t;
+    int fd, ok = -1, i;
+    if (!bsd_sum_ok(file, p->csum)) { say("%s: the package does not match the index", p->name); return -1; }
+    memset(ctl, 0, sizeof *ctl);
+    if ((fd = open(file, O_RDONLY)) < 0) return -1;
+    r = xmalloc(sizeof *r);
+    memset(&t, 0, sizeof t);
+    rmtree(stage);
+    mkpath(stage, 0755);
+    t.dir = stage;
+    in_open(r, fd, 0);
+    do if (unpack_any(r, tar_out, &t) || t.bad) { say("%s: cannot unpack it", p->name); goto out; } while (!in_eof(r));
+    for (i = 0; i < 4; i++) { f = fmt("%s/%s", stage, meta[i]); unlink(f); free(f); }
+    ok = 0;
+out:
+    tar_free(&t);
+    free(r);
+    close(fd);
+    return ok;
+}
+
 static long id_of(const char *file, const char *name);
 
 /* ---- the AUR: its metadata dump is the index, a PKGBUILD is built with makepkg as nobody ---- */
@@ -4526,7 +4665,7 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     free(built); free(outd); free(top); free(dir); free(tgz); free(url); free(in);
 }
 
-/* ---- other systems' repos: Debian and Fedora packages installed whole and alone, Gentoo and the BSDs listed ---- */
+/* ---- foreign repos ---- */
 
 /* signatures in a file one after another, like Debian's Release.gpg: good if any is, armored or not */
 static int pgp_verify_any(const char *file, unsigned char *sig, size_t n)
@@ -4727,6 +4866,7 @@ static int ar_tar(int fd, off_t at, off_t size, outfn *out, void *ctx)
     if (b[0] == 0x1f || b[0] == 0x28 || b[0] == 0xfd) {
         struct in *r = xmalloc(sizeof *r);
         in_open(r, fd, at);
+        r->end = at + size;
         bad = unpack_any(r, out, ctx);
         free(r);
         return bad;
@@ -5572,6 +5712,7 @@ static char *pkg_file(const struct pkg *p)
     const char *b;
     if (OTHER(kinds[p->repo]) && is_local(p)) return xstrdup(p->file);
     if (kinds[p->repo] == PACMAN) return fmt("%s/var/cache/mag/pkg/%s", root, p->file);
+    if (kinds[p->repo] == FREEBSD) { b = strrchr(p->file, '/'); return fmt("%s/var/cache/mag/pkg/%s", root, b ? b + 1 : p->file); }
     if (OTHER(kinds[p->repo]) && p->file) { b = strrchr(p->file, '/'); return fmt("%s/var/cache/mag/pkg/%s", root, b ? b + 1 : p->file); }
     return fmt("%s/var/cache/mag/pkg/%s-%s.apk", root, p->name, p->ver);
 }
@@ -5581,7 +5722,7 @@ static char *pkg_url(const struct pkg *p)
     int k = kinds[p->repo];
     char *b, *u;
     if (k == DEB) { struct list w = words(repo_urls.v[p->repo]); u = fmt("%s/%s", w.v[0], p->file); list_free(&w); return u; }
-    if (OTHER(k)) return fmt("%s/%s", repo_urls.v[p->repo], p->file);
+    if (OTHER(k) || k == FREEBSD) return fmt("%s/%s", repo_urls.v[p->repo], p->file);
     b = pac_base(p->repo);
     u = k == PACMAN ? fmt("%s/%s", b, p->file) : fmt("%s/%s-%s.apk", b, p->name, p->ver);
     free(b);
@@ -5732,7 +5873,7 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     struct tar ctl;
     int i, bad = 0, port = BUILT(kinds[p->repo]);
     int (*un)(const struct pkg *, const char *, const char *, struct tar *) = kinds[p->repo] == PACMAN ? pac_unpack : kinds[p->repo] == DEB ? deb_unpack
-        : kinds[p->repo] == RPM ? rpm_unpack : unpack;
+        : kinds[p->repo] == RPM ? rpm_unpack : kinds[p->repo] == FREEBSD ? bsd_unpack : unpack;
     list_free(&named);
     if (port) {
         memset(&ctl, 0, sizeof ctl);
@@ -6555,11 +6696,13 @@ static void usage(void)
          "  rpm URL                     a repomd repo: Fedora, RHEL, openSUSE (.../releases/43/Everything/x86_64/os)\n"
          "  gentoo URL                  Gentoo's snapshot, gentoo https://distfiles.gentoo.org/snapshots/gentoo-latest.tar.xz\n"
          "  pkgsrc URL                  NetBSD's packages, pkgsrc https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/10.0/All\n"
-         "  freebsd URL, dragonfly URL  pkg.freebsd.org/FreeBSD:14:amd64/latest, DragonFly's dports\n"
+         "  freebsd URL                 FreeBSD's packages, freebsd https://pkg.freebsd.org/FreeBSD:15:amd64/latest\n"
+         "  dragonfly URL               DragonFly's dports\n"
          "  openbsd URL                 cdn.openbsd.org/pub/OpenBSD/7.6/packages/amd64\n"
          "A deb or rpm installs when it is asked for by name (deb:NAME picks the repo) or as a file (mag install ./x.deb),\n"
-         "alone: its dependencies are that system's names and its scripts are not run. The rest is listed for search and\n"
-         "info; mag fetch gets the ebuild or the port's Makefile with its distfiles, checked against their sums.\n"
+         "alone: its dependencies are that system's names and its scripts are not run. FreeBSD's packages install like\n"
+         "any repo's, with their dependencies, checked against the packagesite's sums (their scripts are not run yet).\n"
+         "The rest is listed for search and info; mag fetch gets the ebuild or the port's Makefile with its distfiles, checked against their sums.\n"
          "MAG_ROOT installs somewhere else than /, MAG_ARCH overrides the arch, MAG_FETCH is the download command, which gets a file and an url (curl, else wget, else ftp; plain http:// mag fetches itself)");
 }
 
