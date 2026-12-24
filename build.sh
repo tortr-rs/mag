@@ -14,8 +14,8 @@ if [ "$1" = efi ]; then
     exit
 fi
 arch=x86_64
-[ "$1" = i386 ] && arch=i386
-$CC --target=$arch-unknown-freebsd15.0 -std=gnu11 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-deprecated-non-prototype \
+[ "$1" = i386 ] && arch=i386 M32=-msse2
+$CC --target=$arch-unknown-freebsd15.0 $M32 -std=gnu11 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-deprecated-non-prototype \
     -Wno-unused-parameter -Wno-empty-body -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector \
     -fno-asynchronous-unwind-tables -fno-pie -ffunction-sections -fdata-sections -fuse-ld=lld -Wl,--gc-sections -Wl,-s \
     -Wl,-z,norelro -o mag mag.c

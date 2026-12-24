@@ -7144,8 +7144,8 @@ static int validname(const char *n)
 }
 
 static const struct { const char *n; int s; } signames[] = {
-    {"HUP", 1}, {"INT", 2}, {"QUIT", 3}, {"KILL", 9}, {"USR1", 10}, {"USR2", 12}, {"TERM", 15},
-    {"CONT", 18}, {"STOP", 19}, {"WINCH", 28}, {"PWR", 30}, {0, 0}
+    {"HUP", 1}, {"INT", 2}, {"QUIT", 3}, {"KILL", 9}, {"USR1", SIGUSR1}, {"USR2", SIGUSR2}, {"TERM", 15},
+    {"CONT", SIGCONT}, {"STOP", SIGSTOP}, {"WINCH", SIGWINCH}, {"PWR", SIGPWR}, {0, 0}
 };
 static int parse_signal(const char *v, int w_def)
 {

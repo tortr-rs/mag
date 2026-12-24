@@ -6,6 +6,12 @@
 #ifndef C_H
 #define C_H
 
+/* lock hooks: empty for a program built on c.h, a real lock in libc-chamesle.so where threads exist */
+#ifndef C_LOCK
+#define C_LOCK(l)
+#define C_UNLOCK(l)
+#endif
+
 /* ---- types ---- */
 typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ssize_t;
@@ -2219,38 +2225,45 @@ __asm__(".text\n.global setjmp\n.global _setjmp\nsetjmp:\n_setjmp:\n"
 #endif
 
 /* ---- time ---- */
-struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
-/* there are no time zones here: local time is UTC */
-struct tm *localtime(const time_t *t)
+struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; const char *tm_zone; };
+/* s + off as a date. -1: the year does not fit */
+#ifndef C_DECLS_ONLY
+static int c_tmof(long long s, long off, int dst, const char *zone, struct tm *r)
+{
+    long long days, era, y;
+    int rem, doe, yoe, doy, mp;
+    if (s > (1LL << 62) || s < -(1LL << 62)) { errno = EOVERFLOW; return -1; }
+    s += off; days = s / 86400; rem = s % 86400;
+    if (rem < 0) { rem += 86400; days--; }
+    r->tm_hour = rem / 3600; r->tm_min = rem / 60 % 60; r->tm_sec = rem % 60;
+    r->tm_wday = ((int)(days % 7) + 11) % 7;
+    days += 719468;     /* years from March, eras of 400 */
+    era = (days >= 0 ? days : days - 146096) / 146097;
+    doe = days - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    r->tm_mday = doy - (153 * mp + 2) / 5 + 1;
+    r->tm_mon = mp < 10 ? mp + 2 : mp - 10;
+    y = yoe + era * 400 + (r->tm_mon < 2);
+    if (y - 1900 != (int)(y - 1900)) { errno = EOVERFLOW; return -1; }
+    r->tm_year = y - 1900;
+    r->tm_yday = r->tm_mon < 2 ? doy - 306 : doy + 59 + (y % 4 == 0 && (y % 100 || y % 400 == 0));
+    r->tm_isdst = dst; r->tm_gmtoff = off; r->tm_zone = zone;
+    return 0;
+}
+#endif
+struct tm *gmtime_r(const time_t *t, struct tm *out)
 #ifdef C_DECLS_ONLY
 ;
 #else
-{
-    static struct tm r;
-    long s = *t, days = s / 86400, rem = s % 86400, y = 1970;
-    static const int md[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    r.tm_hour = rem / 3600; r.tm_min = rem / 60 % 60; r.tm_sec = rem % 60;
-    r.tm_wday = (days + 4) % 7;
-    for (;;) {
-        int len = (y % 4 == 0 && (y % 100 || y % 400 == 0)) ? 366 : 365;
-        if (days < len) break;
-        days -= len; y++;
-    }
-    r.tm_year = y - 1900; r.tm_yday = days;
-    for (r.tm_mon = 0; ; r.tm_mon++) {
-        int len = md[r.tm_mon] + (r.tm_mon == 1 && (y % 4 == 0 && (y % 100 || y % 400 == 0)));
-        if (days < len) break;
-        days -= len;
-    }
-    r.tm_mday = days + 1; r.tm_isdst = 0;
-    return &r;
-}
+{ return c_tmof(*t, 0, 0, "UTC", out) ? NULL : out; }
 #endif
 struct tm *gmtime(const time_t *t)
 #ifdef C_DECLS_ONLY
 ;
 #else
-{ return localtime(t); }
+{ static struct tm r; return gmtime_r(t, &r); }
 #endif
 struct timeval { long tv_sec, tv_usec; };
 int gettimeofday(struct timeval *tv, void *tz)
@@ -3166,10 +3179,9 @@ struct group *getgrgid(gid_t gid)
 { return c_getgr(NULL, gid); }
 #endif
 
-/* ---- time, written out [rifle] ----
- * the days between 1970 and a date, counted the way everyone does it. TZ isn't read yet: the time is UTC */
+/* ---- time zones and time, written out [rifle] ---- */
 #ifndef C_DECLS_ONLY
-static long c_days(long y, int m, int d)   /* m 1..12 */
+static long c_days(long y, int m, int d)   /* days since 1970, m 1..12 */
 {
     y -= m <= 2;
     long era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
@@ -3177,21 +3189,330 @@ static long c_days(long y, int m, int d)   /* m 1..12 */
     return era * 146097 + doe - 719468;
 }
 #endif
+#ifndef C_DECLS_ONLY
+static long long c_secs(const struct tm *t)     /* the fields as UTC, out of range or not */
+{
+    long y = 1900L + t->tm_year + t->tm_mon / 12; int m = t->tm_mon % 12;
+    if (m < 0) { m += 12; y--; }
+    return (c_days(y, m + 1, 1) + (long long)t->tm_mday - 1) * 86400 + t->tm_hour * 3600LL + t->tm_min * 60LL + t->tm_sec;
+}
+#endif
 time_t timegm(struct tm *t)
 #ifdef C_DECLS_ONLY
 ;
 #else
 {
-    long y = t->tm_year + 1900 + t->tm_mon / 12; int m = t->tm_mon % 12;
-    if (m < 0) { m += 12; y--; }
-    return c_days(y, m + 1, 1) * 86400L + (t->tm_mday - 1) * 86400L + t->tm_hour * 3600L + t->tm_min * 60L + t->tm_sec;
+    struct tm r;
+    long long s = c_secs(t);
+    if ((time_t)s != s) { errno = EOVERFLOW; return -1; }
+    if (c_tmof(s, 0, 0, "UTC", &r)) return -1;
+    *t = r;
+    return s;
 }
+#endif
+
+#ifdef C_DECLS_ONLY
+extern long timezone;
+#else
+long timezone;
+#endif
+#ifdef C_DECLS_ONLY
+extern int daylight;
+#else
+int daylight;
+#endif
+#ifdef C_DECLS_ONLY
+extern char *tzname[2];
+#else
+char *tzname[2] = { "UTC", "UTC" };
+#endif
+/* TZ: a TZif file (RFC 9636), or a POSIX rule, which is also the footer of the file for the years past its table */
+struct c_tzrule { int kind, m, w, d; long at; };
+#ifndef C_DECLS_ONLY
+static struct {
+    int set;
+    char name[256];
+    unsigned char *buf;
+    const unsigned char *times, *idx, *types;
+    int ntime, ntype, w, rule;
+    const char *abbr[256];
+    const char *std, *dst;
+    long stdoff, dstoff;
+    struct c_tzrule from, to;
+} c_tz;
+#endif
+
+/* tm_zone outlives the zone: names are kept */
+#ifndef C_DECLS_ONLY
+static const char *c_tzkeep(const char *s, size_t n)
+{
+    static struct c_tzab { struct c_tzab *next; char s[]; } *all;
+    struct c_tzab *a;
+    for (a = all; a; a = a->next) if (!strncmp(a->s, s, n) && !a->s[n]) return a->s;
+    if (!(a = malloc(sizeof *a + n + 1))) return "";
+    memcpy(a->s, s, n); a->s[n] = 0;
+    a->next = all; all = a;
+    return a->s;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static const char *c_tzabbr(const char **s)
+{
+    const char *b = *s, *e;
+    if (*b == '<') { for (e = ++b; *e && *e != '>'; e++) ; if (!*e) return NULL; *s = e + 1; }
+    else { for (e = b; (*e | 32) >= 'a' && (*e | 32) <= 'z'; e++) ; *s = e; }
+    return e - b < 3 ? NULL : c_tzkeep(b, e - b);
+}
+#endif
+#ifndef C_DECLS_ONLY
+static int c_tznum(const char **s, int lo, int hi)      /* -1: not there, or out of lo..hi */
+{
+    int v = 0;
+    if (**s < '0' || **s > '9') return -1;
+    while (**s >= '0' && **s <= '9') if ((v = v * 10 + *(*s)++ - '0') > hi) return -1;
+    return v < lo ? -1 : v;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static int c_tzhms(const char **s, long *out)
+{
+    int neg = **s == '-', h, m = 0, sec = 0;
+    if (**s == '-' || **s == '+') ++*s;
+    if ((h = c_tznum(s, 0, 167)) < 0) return -1;
+    if (**s == ':') { ++*s; if ((m = c_tznum(s, 0, 59)) < 0) return -1; }
+    if (**s == ':') { ++*s; if ((sec = c_tznum(s, 0, 59)) < 0) return -1; }
+    *out = h * 3600L + m * 60 + sec;
+    if (neg) *out = -*out;
+    return 0;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static int c_tzwhen(const char **s, struct c_tzrule *r)
+{
+    if (*(*s)++ != ',') return -1;
+    r->kind = 0; r->at = 7200;
+    if (**s == 'M') {
+        r->kind = *(*s)++;
+        if ((r->m = c_tznum(s, 1, 12)) < 0 || *(*s)++ != '.') return -1;
+        if ((r->w = c_tznum(s, 1, 5)) < 0 || *(*s)++ != '.') return -1;
+        if ((r->d = c_tznum(s, 0, 6)) < 0) return -1;
+    } else {
+        if (**s == 'J') r->kind = *(*s)++;
+        if ((r->d = c_tznum(s, r->kind == 'J', 365)) < 0) return -1;
+    }
+    if (**s == '/') { ++*s; return c_tzhms(s, &r->at); }
+    return 0;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static int c_tzposix(const char *s)
+{
+    long v;
+    c_tz.rule = 0; c_tz.dst = NULL;
+    if (!(c_tz.std = c_tzabbr(&s)) || c_tzhms(&s, &v)) return -1;
+    c_tz.stdoff = -v;
+    if (*s) {
+        if (!(c_tz.dst = c_tzabbr(&s))) return -1;
+        c_tz.dstoff = c_tz.stdoff + 3600;
+        if (*s && *s != ',') { if (c_tzhms(&s, &v)) return -1; c_tz.dstoff = -v; }
+        if (!*s) s = ",M3.2.0,M11.1.0";
+        if (c_tzwhen(&s, &c_tz.from) || c_tzwhen(&s, &c_tz.to) || *s) return -1;
+    }
+    c_tz.rule = 1;
+    return 0;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static long long c_tzbe(const unsigned char *p, int n)
+{
+    long long v = (signed char)*p;
+    while (--n) v = v * 256 + *++p;
+    return v;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static int c_tzfile(const char *name)
+{
+    char path[PATH_MAX], foot[128];
+    const unsigned char *p, *end, *q;
+    long long n[6], body;
+    int fd, i, len = 0, k, w = 4;
+    if (strstr(name, "..") || strlen(name) + 32 > sizeof path) return -1;
+    strcpy(path, *name == '/' ? "" : "/usr/share/zoneinfo/"); strcat(path, name);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return -1;
+    if (!(c_tz.buf = malloc(65536))) { close(fd); return -1; }
+    while (len < 65536 && (k = read(fd, c_tz.buf + len, 65536 - len)) > 0) len += k;
+    close(fd);
+    p = c_tz.buf; end = p + len;
+    for (;;) {
+        if (end - p < 44 || memcmp(p, "TZif", 4)) goto bad;
+        for (i = 0; i < 6; i++) if ((n[i] = c_tzbe(p + 20 + 4 * i, 4)) < 0) goto bad;     /* isut isstd leap time type char */
+        body = n[3] * (w + 1) + n[4] * 6 + n[5] + n[2] * (w + 4) + n[1] + n[0];
+        if (body > end - p - 44) goto bad;
+        if (w == 8 || p[4] < '2') break;
+        p += 44 + body; w = 8;
+    }
+    if (n[4] < 1 || n[4] > 256 || n[5] < 1) goto bad;
+    c_tz.w = w; c_tz.ntime = n[3]; c_tz.ntype = n[4];
+    c_tz.times = p + 44; c_tz.idx = c_tz.times + n[3] * w; c_tz.types = c_tz.idx + n[3];
+    q = c_tz.types + n[4] * 6;
+    if (q[n[5] - 1]) goto bad;
+    for (i = 0; i < c_tz.ntime; i++) if (c_tz.idx[i] >= n[4]) goto bad;
+    for (i = 0; i < c_tz.ntype; i++) {
+        const char *a = (const char *)q + c_tz.types[i * 6 + 5];
+        if (c_tz.types[i * 6 + 5] >= n[5]) goto bad;
+        c_tz.abbr[i] = c_tzkeep(a, strlen(a));
+    }
+    c_tz.rule = 0;
+    if (w == 8 && (p += 44 + body) < end && *p++ == '\n') {
+        for (i = 0; p + i < end && p[i] != '\n' && i < (int)sizeof foot - 1; i++) foot[i] = p[i];
+        foot[i] = 0;
+        if (p + i < end && p[i] == '\n' && i) c_tzposix(foot);
+    }
+    return 0;
+bad:
+    free(c_tz.buf); c_tz.buf = NULL; c_tz.ntime = c_tz.ntype = 0;
+    return -1;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static long c_tztype(int i, int *dst, const char **zone)
+{
+    *dst = !!c_tz.types[i * 6 + 4]; *zone = c_tz.abbr[i];
+    return c_tzbe(c_tz.types + i * 6, 4);
+}
+#endif
+#ifndef C_DECLS_ONLY
+static long long c_tzstart(long y, const struct c_tzrule *r)
+{
+    long d = c_days(y, 1, 1), n;
+    if (r->kind == 'M') {
+        d = c_days(y, r->m, 1); n = c_days(y + r->m / 12, r->m % 12 + 1, 1);
+        d += (r->d - (d % 7 + 11) % 7 + 7) % 7 + (r->w - 1) * 7;
+        while (d >= n) d -= 7;
+    } else d += r->d - (r->kind == 'J' && (r->d < 60 || c_days(y, 3, 1) - d == 59));
+    return d * 86400LL + r->at;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static long c_tzfind(long long t, int *dst, const char **zone)     /* the offset at t */
+{
+    int lo = 0, hi = c_tz.ntime;
+    struct tm r;
+    if (c_tz.ntype && hi && t < c_tzbe(c_tz.times, c_tz.w)) return c_tztype(0, dst, zone);
+    if (hi && (t < c_tzbe(c_tz.times + (hi - 1) * c_tz.w, c_tz.w) || !c_tz.rule)) {
+        while (hi - lo > 1) {
+            int mid = (lo + hi) / 2;
+            if (t < c_tzbe(c_tz.times + mid * c_tz.w, c_tz.w)) hi = mid; else lo = mid;
+        }
+        return c_tztype(c_tz.idx[lo], dst, zone);
+    }
+    if (!c_tz.rule) return c_tztype(0, dst, zone);
+    *dst = 0; *zone = c_tz.std;
+    if (c_tz.dst && !c_tmof(t, c_tz.stdoff, 0, NULL, &r)) {
+        long long a = c_tzstart(r.tm_year + 1900L, &c_tz.from) - c_tz.stdoff, b = c_tzstart(r.tm_year + 1900L, &c_tz.to) - c_tz.dstoff;
+        if (a < b ? t >= a && t < b : t >= a || t < b) { *dst = 1; *zone = c_tz.dst; return c_tz.dstoff; }
+    }
+    return c_tz.stdoff;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static void c_tzload(void)      /* C_LOCK(c_tz_lock) held */
+{
+    const char *e = getenv("TZ"), *z;
+    int i, d;
+    if (c_tz.set == 1 + !!e && (!e || !strncmp(e, c_tz.name, sizeof c_tz.name - 1))) return;
+    c_tz.set = 1 + !!e;
+    c_tz.name[0] = 0;
+    if (e) { strncpy(c_tz.name, e, sizeof c_tz.name - 1); c_tz.name[sizeof c_tz.name - 1] = 0; }
+    free(c_tz.buf); c_tz.buf = NULL; c_tz.ntime = c_tz.ntype = c_tz.rule = 0;
+    if (e && (getuid() != geteuid() || getgid() != getegid())) e = NULL;
+    if (e && *e == ':') e++;
+    if (e ? !*e || (c_tzfile(e) && c_tzposix(e)) : c_tzfile("/etc/localtime")) c_tzposix("UTC0");
+    timezone = daylight = 0; tzname[0] = tzname[1] = NULL;
+    for (i = 0; i < (c_tz.ntime ? c_tz.ntime : c_tz.ntype); i++) {
+        long off = c_tztype(c_tz.ntime ? c_tz.idx[i] : i, &d, &z);
+        tzname[d] = (char *)z;
+        if (d) daylight = 1; else timezone = -off;
+    }
+    if (c_tz.rule) {
+        tzname[0] = (char *)c_tz.std; timezone = -c_tz.stdoff;
+        if (c_tz.dst) { tzname[1] = (char *)c_tz.dst; daylight = 1; }
+    }
+    if (!tzname[0]) tzname[0] = tzname[1] ? tzname[1] : "UTC";
+    if (!tzname[1]) tzname[1] = tzname[0];
+}
+#endif
+void tzset(void)
+#ifdef C_DECLS_ONLY
+;
+#else
+{ C_LOCK(c_tz_lock); c_tzload(); C_UNLOCK(c_tz_lock); }
+#endif
+struct tm *localtime_r(const time_t *t, struct tm *out)
+#ifdef C_DECLS_ONLY
+;
+#else
+{
+    const char *z;
+    int dst;
+    long off;
+    C_LOCK(c_tz_lock);
+    if (!c_tz.set) c_tzload();
+    off = c_tzfind(*t, &dst, &z);
+    C_UNLOCK(c_tz_lock);
+    return c_tmof(*t, off, dst, z, out) ? NULL : out;
+}
+#endif
+struct tm *localtime(const time_t *t)
+#ifdef C_DECLS_ONLY
+;
+#else
+{ static struct tm r; tzset(); return localtime_r(t, &r); }
 #endif
 time_t mktime(struct tm *t)
 #ifdef C_DECLS_ONLY
 ;
 #else
-{ return timegm(t); }
+{
+    long long u = c_secs(t), a, b, v;
+    long oa, ob, o;
+    int da, db, d, i, want = t->tm_isdst;
+    const char *z;
+    struct tm r;
+    C_LOCK(c_tz_lock);
+    c_tzload();
+    /* the offsets on either side; in a gap the one before it, as the others do */
+    oa = c_tzfind(u - 86400, &d, &z); ob = c_tzfind(u + 86400, &d, &z);
+    a = u - oa; b = u - ob;
+    da = c_tzfind(a, &d, &z) == oa; db = c_tzfind(b, &i, &z) == ob;
+    v = db && (!da || (want >= 0 && d != !!want)) ? b : a;
+    o = c_tzfind(v, &d, &z);
+    /* summer time asked for in winter, or the other way: that clock's offset */
+    if (want >= 0 && d != !!want)
+        for (i = 2; i < 28; i++) {
+            o = c_tzfind(v + (i & 1 ? -1 : 1) * (i / 2) * 28 * 86400LL, &d, &z);
+            if (d == !!want) { v = u - o; break; }
+        }
+    o = c_tzfind(v, &d, &z);
+    C_UNLOCK(c_tz_lock);
+    if ((time_t)v != v) { errno = EOVERFLOW; return -1; }
+    if (c_tmof(v, o, d, z, &r)) return -1;
+    *t = r;
+    return v;
+}
+#endif
+#ifndef C_DECLS_ONLY
+static int c_isoweek(const struct tm *t, int *year)
+{
+    int y = t->tm_year + 1900, w = (t->tm_yday - (t->tm_wday + 6) % 7 + 10) / 7;
+#define C_P(y) (((y) + (y) / 4 - (y) / 100 + (y) / 400) % 7)
+#define C_WEEKS(y) (52 + (C_P(y) == 4 || C_P((y) - 1) == 3))
+    if (w < 1) { y--; w = C_WEEKS(y); }
+    else if (w > C_WEEKS(y)) { y++; w = 1; }
+    *year = y;
+    return w;
+}
 #endif
 #ifndef C_DECLS_ONLY
 static const char *c_wday[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
@@ -3212,6 +3533,7 @@ size_t strftime(char *buf, size_t cap, const char *fmt, const struct tm *t)
         if (*fmt != '%') { if (n + 1 >= cap) return 0; buf[n++] = *fmt; continue; }
         fmt++;
         if (*fmt == '-' || *fmt == '_' || *fmt == '0') { pad = *fmt++; }   /* %-d no padding, %_d spaces */
+        if ((*fmt == 'E' || *fmt == 'O') && fmt[1]) fmt++;
         tmp[0] = 0;
         switch (*fmt) {
         case 'a': r = c_wday[t->tm_wday % 7]; snprintf(tmp, 4, "%s", r); r = tmp; break;
@@ -3237,7 +3559,7 @@ size_t strftime(char *buf, size_t cap, const char *fmt, const struct tm *t)
         case 'P': r = t->tm_hour < 12 ? "am" : "pm"; break;
         case 'r': snprintf(tmp, sizeof tmp, "%02d:%02d:%02d %s", t->tm_hour % 12 ? t->tm_hour % 12 : 12, t->tm_min, t->tm_sec, t->tm_hour < 12 ? "AM" : "PM"); break;
         case 'R': snprintf(tmp, sizeof tmp, "%02d:%02d", t->tm_hour, t->tm_min); break;
-        case 's': { struct tm c = *t; snprintf(tmp, sizeof tmp, "%ld", (long)timegm(&c)); break; }
+        case 's': { struct tm c = *t; snprintf(tmp, sizeof tmp, "%ld", (long)mktime(&c)); break; }
         case 'S': snprintf(tmp, sizeof tmp, pad == '-' ? "%d" : pad == '_' ? "%2d" : "%02d", t->tm_sec); break;
         case 't': r = "\t"; break;
         case 'T': case 'X': snprintf(tmp, sizeof tmp, "%02d:%02d:%02d", t->tm_hour, t->tm_min, t->tm_sec); break;
@@ -3246,8 +3568,14 @@ size_t strftime(char *buf, size_t cap, const char *fmt, const struct tm *t)
         case 'x': snprintf(tmp, sizeof tmp, "%02d/%02d/%02d", t->tm_mon + 1, t->tm_mday, t->tm_year % 100); break;
         case 'y': snprintf(tmp, sizeof tmp, "%02d", t->tm_year % 100); break;
         case 'Y': snprintf(tmp, sizeof tmp, "%d", t->tm_year + 1900); break;
-        case 'z': r = "+0000"; break;
-        case 'Z': r = "UTC"; break;
+        case 'U': snprintf(tmp, sizeof tmp, "%02d", (t->tm_yday + 7 - t->tm_wday) / 7); break;
+        case 'W': snprintf(tmp, sizeof tmp, "%02d", (t->tm_yday + 7 - (t->tm_wday + 6) % 7) / 7); break;
+        case 'V': { int y; snprintf(tmp, sizeof tmp, "%02d", c_isoweek(t, &y)); break; }
+        case 'G': case 'g': { int y; c_isoweek(t, &y); snprintf(tmp, sizeof tmp, *fmt == 'G' ? "%d" : "%02d", *fmt == 'G' ? y : abs(y % 100)); break; }
+        case 'v': snprintf(tmp, sizeof tmp, "%2d-%.3s-%d", t->tm_mday, c_month[t->tm_mon % 12], t->tm_year + 1900); break;
+        case 'z': { long o = t->tm_gmtoff / 60; snprintf(tmp, sizeof tmp, "%c%02ld%02ld", t->tm_gmtoff < 0 ? '-' : '+', labs(o) / 60, labs(o) % 60); break; }
+        case 'Z': r = t->tm_zone ? t->tm_zone : ""; break;
+        case '+': { size_t k = strftime(buf + n, cap - n, "%a %b %e %H:%M:%S %Z %Y", t); if (!k) return 0; n += k; continue; }
         case '%': r = "%"; break;
         default: snprintf(tmp, sizeof tmp, "%%%c", *fmt); break;
         }
@@ -6322,39 +6650,6 @@ int fputs_unlocked(const char *s, FILE *f)
 #define CLOCK_BOOTTIME 7
 #define TIMER_ABSTIME 1
 #endif
-#ifdef C_DECLS_ONLY
-extern long timezone;
-#else
-long timezone;
-#endif
-#ifdef C_DECLS_ONLY
-extern int daylight;
-#else
-int daylight;
-#endif
-#ifdef C_DECLS_ONLY
-extern char *tzname[2];
-#else
-char *tzname[2] = { "UTC", "UTC" };
-#endif
-void tzset(void)
-#ifdef C_DECLS_ONLY
-;
-#else
-{ }
-#endif
-struct tm *gmtime_r(const time_t *t, struct tm *out)
-#ifdef C_DECLS_ONLY
-;
-#else
-{ *out = *gmtime(t); return out; }
-#endif
-struct tm *localtime_r(const time_t *t, struct tm *out)
-#ifdef C_DECLS_ONLY
-;
-#else
-{ *out = *localtime(t); return out; }
-#endif
 double difftime(time_t a, time_t b)
 #ifdef C_DECLS_ONLY
 ;
@@ -6381,13 +6676,13 @@ char *ctime_r(const time_t *t, char *buf)
 #ifdef C_DECLS_ONLY
 ;
 #else
-{ return asctime_r(localtime(t), buf); }
+{ struct tm r; return localtime_r(t, &r) ? asctime_r(&r, buf) : NULL; }
 #endif
 char *ctime(const time_t *t)
 #ifdef C_DECLS_ONLY
 ;
 #else
-{ static char buf[32]; return ctime_r(t, buf); }
+{ static char buf[32]; tzset(); return ctime_r(t, buf); }
 #endif
 int clock_settime(int clk, const struct timespec *t)
 #ifdef C_DECLS_ONLY
@@ -6478,7 +6773,18 @@ char *strptime(const char *s, const char *fmt, struct tm *tm)
         case 'F': s = strptime(s, "%Y-%m-%d", tm); if (!s) return NULL; break;
         case 'D': s = strptime(s, "%m/%d/%y", tm); if (!s) return NULL; break;
         case 'n': case 't': while (isspace((unsigned char)*s)) s++; break;
-        case 'z': if (*s == 'Z') { s++; break; } if (*s != '+' && *s != '-') return NULL; s++; while (isdigit((unsigned char)*s) || *s == ':') s++; break;
+        case 'z':
+            if (*s == 'Z') { s++; tm->tm_gmtoff = 0; break; }
+            if (*s != '+' && *s != '-') return NULL;
+            for (v = i = 0, e = (char *)s + 1; i < 4 && (isdigit((unsigned char)*e) || (*e == ':' && i == 2)); e++) if (*e != ':') { v = v * 10 + *e - '0'; i++; }
+            if (i != 2 && i != 4) return NULL;
+            if (i == 2) v *= 100;
+            tm->tm_gmtoff = (v / 100 * 60 + v % 100) * (*s == '-' ? -60 : 60); s = e; break;
+        case 's': { time_t c = strtoll(s, &e, 10); if (e == s || !localtime_r(&c, tm)) return NULL; s = e; break; }
+        case 'I': v = strtol(s, &e, 10); if (e == s || v < 1 || v > 12) return NULL; tm->tm_hour = tm->tm_hour / 12 * 12 + v % 12; s = e; break;
+        case 'p':
+            if (strncasecmp(s, "am", 2) && strncasecmp(s, "pm", 2)) return NULL;
+            tm->tm_hour = tm->tm_hour % 12 + ((*s | 32) == 'p' ? 12 : 0); s += 2; break;
         case 'Z': while (isalpha((unsigned char)*s)) s++; break;
         case '%': if (*s++ != '%') return NULL; break;
         default: return NULL;
