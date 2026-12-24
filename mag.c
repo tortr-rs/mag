@@ -2594,6 +2594,9 @@ static struct pkg *newest(const char *name)
 
 /* ---- what is installed ---- */
 
+/* settings: a changed one is kept, the new one goes beside it */
+static int in_etc(const char *f) { return !strncmp(f, "etc/", 4) || !strncmp(f, "usr/local/etc/", 14); }
+
 static char *dbdir(const char *name) { return fmt("%s/var/lib/mag/%s", root, name); }
 
 static char *db_get(const char *name, const char *what)
@@ -5912,7 +5915,7 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
         /* a package upgraded in the same run may be letting go of the file, as chamesle-base did of /sbin/service */
         if (o && strcmp(o, p->name) && !has(planned, o) && (has(&takes, o) || (kinds[p->repo] == APK && replaces(p, o)))) { if (!has(&takes, o)) push(&takes, xstrdup(o)); }
         else if (o && strcmp(o, p->name) && !has(planned, o)) { if (bad < 5) say("%s wants /%s, which %s has", p->name, files.v[i], o); bad++; }
-        else if (!o && exists(full) && strncmp(files.v[i], "etc/", 4) && !(lstat(full, &st) == 0 && S_ISLNK(st.st_mode))) {
+        else if (!o && exists(full) && !in_etc(files.v[i]) && !(lstat(full, &st) == 0 && S_ISLNK(st.st_mode))) {
             char *from = fmt("%s/%s", stage, files.v[i]);
             if (!same_file(from, full)) { if (bad < 5) say("%s wants /%s, which is there already and is different", p->name, files.v[i]); bad++; }
             free(from);
@@ -5968,13 +5971,13 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
             unlink(to);
             if (symlink(tgt, to) < 0) { say("cannot link %s: %s", to, strerror(errno)); bad = 1; }
             else if (!geteuid()) lchown(to, st.st_uid, st.st_gid);
-        } else if (!strncmp(files.v[i], "etc/", 4) && exists(to) && !same_file(from, to) && !etc_untouched(&sums, files.v[i], to)) {
+        } else if (in_etc(files.v[i]) && exists(to) && !same_file(from, to) && !etc_untouched(&sums, files.v[i], to)) {
             char *alt = fmt("%s.new", to);
             printf("==> /%s is changed here, the new one is /%s.new\n", files.v[i], files.v[i]);
             if (copy_into(from, alt, &st) < 0) { say("cannot write %s: %s", alt, strerror(errno)); bad = 1; }
             free(alt);
         } else if (copy_into(from, to, &st) < 0) { say("cannot write %s: %s", to, strerror(errno)); bad = 1; }
-        if (!strncmp(files.v[i], "etc/", 4) && S_ISREG(st.st_mode)) {
+        if (in_etc(files.v[i]) && S_ISREG(st.st_mode)) {
             char *sum = sha256_file(from);
             if (sum) { push(&newsums, fmt("%s %s", sum, files.v[i])); free(sum); }
         }
