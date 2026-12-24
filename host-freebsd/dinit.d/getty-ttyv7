@@ -1,0 +1,6 @@
+type = process
+command = /usr/libexec/getty Pc ttyv7
+after = rc
+restart = true
+restart-delay = 1
+restart-limit-count = 0

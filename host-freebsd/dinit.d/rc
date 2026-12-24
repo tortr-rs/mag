@@ -1,0 +1,7 @@
+# the system's rc.d services, started by /etc/rc and stopped by /etc/rc.shutdown as they always were
+type = scripted
+command = /bin/sh /etc/rc autoboot
+stop-command = /bin/sh /etc/rc.shutdown
+options = runs-on-console
+start-timeout = 0
+stop-timeout = 90

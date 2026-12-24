@@ -8926,6 +8926,16 @@ static void noel_boot(void)
 
     /* the root as rw: the kernel may have mounted it read-only */
     if (!*R && mount("", "/", "", W_MS_REMOUNT, "") < 0) w_say("remount / rw: %s", strerror(errno));
+    /* /etc/winchester/rc-host: /etc/rc runs as a service and does the rest, winchester only needs /proc and /run */
+    char *host = rp("/etc/winchester/rc-host");
+    r = stat(host, &st);
+    free(host);
+    if (!r) {
+        if ((r = sys1(SYS_kldload, "linprocfs")) < 0 && r != -EEXIST) w_say("kldload linprocfs: %s", strerror((int)-r));
+        mnt("linprocfs", "/proc", "linprocfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
+        mnt("run", "/run", "tmpfs", W_MS_NOSUID, "mode=0755");
+        return;
+    }
     for (i = 0; mods[i]; i++)
         if ((r = sys1(SYS_kldload, mods[i])) < 0 && r != -EEXIST && r != -ENOENT)
             w_say("kldload %s: %s", mods[i], strerror((int)-r));
