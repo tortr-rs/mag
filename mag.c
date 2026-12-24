@@ -4482,6 +4482,252 @@ static int bsd_sum_ok(const char *file, const char *want)
     return ok;
 }
 
+/* a JSON string at s (on its quote) into o, without newlines unless raw; returns what follows it */
+static const char *js_text(const char *s, struct buf *o, int raw)
+{
+    o->n = 0;
+    buf_add(o, "", 0);
+    for (s++; *s && *s != '"'; s++) {
+        char c = *s;
+        if (c == '\\' && s[1]) {
+            c = *++s;
+            if (c == 'u' && isxdigit(s[1]) && isxdigit(s[2]) && isxdigit(s[3]) && isxdigit(s[4])) {
+                char h[5] = { s[1], s[2], s[3], s[4], 0 }, u[3];
+                unsigned v = strtoul(h, NULL, 16);
+                s += 4;
+                if (v < 0x80) { c = v < 0x20 ? ' ' : v; buf_add(o, &c, 1); }
+                else if (v < 0x800) { u[0] = 0xc0 | v >> 6; u[1] = 0x80 | (v & 63); buf_add(o, u, 2); }
+                else if (v < 0xd800 || v > 0xdfff) { u[0] = 0xe0 | v >> 12; u[1] = 0x80 | (v >> 6 & 63); u[2] = 0x80 | (v & 63); buf_add(o, u, 3); }
+                continue;
+            }
+            if (raw && (c == 'n' || c == 't')) c = c == 'n' ? '\n' : '\t';
+            else if (c == 'n' || c == 't' || c == 'r' || c == 'b' || c == 'f') c = ' ';
+        }
+        if (!raw && (c == '\n' || c == '\r')) c = ' ';
+        buf_add(o, &c, 1);
+    }
+    return *s ? s + 1 : s;
+}
+
+static const char *js_str(const char *s, struct buf *o) { return js_text(s, o, 0); }
+
+static const char *js_ws(const char *s) { while (*s == ' ' || *s == '\n' || *s == '\r' || *s == '\t' || *s == ',') s++; return s; }
+
+static const char *js_skip(const char *s)
+{
+    int depth = 0;
+    if (*s == '"') { for (s++; *s && *s != '"'; s++) if (*s == '\\' && s[1]) s++; return *s ? s + 1 : s; }
+    if (*s == '{' || *s == '[') {
+        for (; *s; s++) {
+            if (*s == '"') { s = js_skip(s) - 1; continue; }
+            if (*s == '{' || *s == '[') depth++;
+            else if ((*s == '}' || *s == ']') && !--depth) return s + 1;
+        }
+        return s;
+    }
+    while (*s && *s != ',' && *s != '}' && *s != ']' && *s != '\n') s++;
+    return s;
+}
+
+/* what a FreeBSD package runs around its install, from +MANIFEST, as sh scripts of mag's. "scripts" are sh already,
+ * url-encoded; "lua_scripts" come in a few shapes the ports framework writes, put in sh here */
+
+static int hexv(int c) { return isdigit(c) ? c - '0' : (c | 32) - 'a' + 10; }
+
+static void buf_puts(struct buf *b, const char *s) { buf_add(b, s, strlen(s)); }
+
+/* the string in quotes after key in s, under /usr/local unless absolute; NULL if there is none */
+static char *lua_path(const char *s, const char *key)
+{
+    const char *q = strstr(s, key), *e;
+    if (!q || !(q = strchr(q, '"')) || !(e = strchr(++q, '"'))) return NULL;
+    return fmt("%s%.*s", *q == '/' ? "" : "/usr/local/", (int)(e - q), q);
+}
+
+/* the literal pkg.exec({"a", "b"}) calls of s as commands; how many */
+static int lua_execs(const char *s, struct buf *out)
+{
+    int n = 0;
+    while ((s = strstr(s, "pkg.exec({"))) {
+        const char *e = strchr(s, '}'), *c;
+        struct buf l = { 0 };
+        int q = 0, bad = 0;
+        if (!e) break;
+        for (c = s + 10; c < e; c++) {
+            if (*c == '"') { q = !q; buf_puts(&l, q ? "'" : "' "); }
+            else if (q && *c == '\'') bad = 1;
+            else if (q) buf_add(&l, c, 1);
+            else if (!strchr(", \t\n", *c)) bad = 1;
+        }
+        if (!bad && l.n) { buf_add(out, l.p, l.n); buf_puts(out, "\n"); n++; }
+        free(l.p);
+        s = e;
+    }
+    return n;
+}
+
+static void lua_sh(const char *pkg, const char *when, const char *s, struct buf *out)
+{
+    int post = !strcmp(when, "post-install"), pre = !strcmp(when, "pre-deinstall");
+    char *a, *b, *l = NULL;
+    if (!strncmp(s, "-- args: ", 9)) {      /* @sample FILE [TARGET] */
+        struct list w;
+        char *line = xstrndup(s + 9, strcspn(s + 9, "\n"));
+        size_t n;
+        w = words(line);
+        free(line);
+        if (!w.n) return;
+        a = fmt("%s%s", *w.v[0] == '/' ? "" : "/usr/local/", w.v[0]);
+        if (w.n > 1) b = fmt("%s%s", *w.v[1] == '/' ? "" : "/usr/local/", w.v[1]);
+        else { b = xstrdup(a); n = strlen(b); if (n > 7 && !strcmp(b + n - 7, ".sample")) b[n - 7] = 0; }
+        if (post && strcmp(a, b)) l = fmt("[ -e '%s' ] || cp -p '%s' '%s'\n", b, a, b);
+        else if (pre && strcmp(a, b)) l = fmt("cmp -s '%s' '%s' && rm -f '%s'\n", a, b, b);
+        list_free(&w); free(a); free(b);
+    } else if ((a = lua_path(s, "shell_path = pkg.prefixed_path("))) {     /* @shell */
+        if (post) l = fmt("grep -qx '%s' /etc/shells 2>/dev/null || echo '%s' >>/etc/shells\n", a, a);
+        else if (pre) l = fmt("grep -vx '%s' /etc/shells >/etc/shells.mag; cat /etc/shells.mag >/etc/shells; rm -f /etc/shells.mag\n", a);
+        free(a);
+    } else if (strstr(s, "\"mkfontscale\"") && (a = lua_path(s, "fontdir"))) {      /* @fontsdir */
+        l = fmt("[ ! -d '%s' ] || { mkfontscale '%s'; mkfontdir '%s'; }\n", a, a, a);
+        free(a);
+    } else if (!lua_execs(s, out)) say("%s: its %s has a Lua step mag does not know, not run", pkg, when);
+    if (l) buf_puts(out, l);
+    free(l);
+}
+
+static void ctl_add(struct tar *t, const char *name, const struct buf *b)
+{
+    struct ent *e;
+    t->ents = xrealloc(t->ents, (t->nents + 1) * sizeof *t->ents);
+    e = &t->ents[t->nents++];
+    e->name = fmt(".%s", name);
+    e->data = *b;
+}
+
+static void bsd_scripts(const char *pkg, const char *m, struct tar *ctl)
+{
+    static const char *const when[] = { "pre-install", "post-install", "pre-deinstall", "post-deinstall" };
+    struct buf out[4] = { { 0 } }, k = { 0 }, v = { 0 };
+    int i;
+    m = js_ws(m);
+    if (*m != '{') return;
+    for (m = js_ws(m + 1); *m == '"'; m = js_ws(m)) {
+        int lua, w;
+        m = js_ws(js_str(m, &k));
+        if (*m == ':') m = js_ws(m + 1);
+        buf_add(&k, "", 1);
+        lua = !strcmp((char *)k.p, "lua_scripts");
+        if ((!lua && strcmp((char *)k.p, "scripts")) || *m != '{') { m = js_skip(m); continue; }
+        for (m = js_ws(m + 1); *m == '"'; m = js_ws(m)) {
+            char name[32], *c, *d;
+            m = js_ws(js_str(m, &k));
+            if (*m == ':') m = js_ws(m + 1);
+            snprintf(name, sizeof name, "%.*s", (int)k.n, (char *)k.p);
+            for (w = 0; w < 4 && strcmp(name, when[w]); w++) ;
+            if (lua && *m == '[') {
+                for (m = js_ws(m + 1); *m == '"'; m = js_ws(m)) {
+                    m = js_text(m, &v, 1);
+                    buf_add(&v, "", 1);
+                    if (w < 4) lua_sh(pkg, name, (char *)v.p, &out[w]);
+                }
+                if (*m == ']') m++;
+                continue;
+            }
+            if (*m != '"') { m = js_skip(m); continue; }
+            m = js_text(m, &v, 1);
+            buf_add(&v, "", 1);
+            for (c = d = (char *)v.p; *c; c++)
+                if (*c == '%' && isxdigit((unsigned char)c[1]) && isxdigit((unsigned char)c[2])) { *d++ = hexv(c[1]) << 4 | hexv(c[2]); c += 2; }
+                else *d++ = *c;
+            *d = 0;
+            /* install and deinstall run before and after, with PRE-INSTALL and the like as $2 */
+            for (i = 0; i < 4; i++) {
+                int both = !strcmp(name, i < 2 ? "install" : "deinstall");
+                if (i != w && !both) continue;
+                buf_puts(&out[i], "(\n");
+                if (both) {
+                    char *set = fmt("set -- %s %s-%s\n", pkg, i % 2 ? "POST" : "PRE", i < 2 ? "INSTALL" : "DEINSTALL");
+                    buf_puts(&out[i], set);
+                    free(set);
+                }
+                buf_puts(&out[i], (char *)v.p);
+                buf_puts(&out[i], "\n) || rc=$?\n");
+            }
+        }
+        if (*m == '}') m++;
+    }
+    for (i = 0; i < 4; i++) {
+        struct buf b = { 0 };
+        if (!out[i].n) continue;
+        buf_puts(&b, "#!/bin/sh\nexport PKG_PREFIX=/usr/local PKG_NAME=");
+        buf_puts(&b, pkg);
+        buf_puts(&b, "\nrc=0\n");
+        buf_add(&b, out[i].p, out[i].n);
+        buf_puts(&b, "exit $rc\n");
+        ctl_add(ctl, when[i], &b);
+        if (i < 2) {    /* an upgrade runs them again, as pkg does */
+            struct buf u = { 0 };
+            buf_add(&u, b.p, b.n);
+            ctl_add(ctl, i ? "post-upgrade" : "pre-upgrade", &u);
+        }
+        free(out[i].p);
+    }
+    free(k.p); free(v.p);
+}
+
+/* pkg's triggers, /usr/local/share/pkg/triggers/NAME.ucl: a path to watch and what to exec when it changed */
+static void bsd_triggers(const struct list *changed)
+{
+    char *dir = fmt("%s/usr/local/share/pkg/triggers", root);
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    struct buf out = { 0 };
+    int i;
+    while (d && (de = readdir(d))) {
+        size_t n = strlen(de->d_name);
+        char *f, *t, *p, *e, *tr;
+        if (n < 5 || strcmp(de->d_name + n - 4, ".ucl")) continue;
+        f = fmt("%s/%s", dir, de->d_name);
+        t = slurp(f, NULL);
+        free(f);
+        if (!t) continue;
+        if ((tr = strstr(t, "\ntrigger:")) && !strncmp(t, "path_glob: \"*/share/icons/*\"", 28)) {
+            for (i = 0; i < changed->n; i++) {
+                char *ic = strstr(changed->v[i], "/share/icons/"), *l;
+                if (!ic || !ic[13] || strchr(ic + 13, '/')) continue;
+                l = fmt("[ ! -f '%s/index.theme' ] || /usr/local/bin/gtk-update-icon-cache -q -t -f '%s'\n", changed->v[i], changed->v[i]);
+                buf_puts(&out, l);
+                free(l);
+            }
+        } else if (tr && !strncmp(t, "path:", 5)) {
+            int hit = 0;
+            char *nl = strchr(t, '\n');
+            if (nl) *nl = 0;
+            for (p = t + 5; *p && !hit; p = e) {
+                while (*p && *p != '/') p++;
+                e = p + strcspn(p, "\", ]\t");
+                for (i = 0; i < changed->n && e > p; i++)
+                    if (!strncmp(changed->v[i], p, e - p) && (!changed->v[i][e - p] || changed->v[i][e - p] == '/')) hit = 1;
+            }
+            if (nl) *nl = '\n';
+            if (hit) lua_execs(tr, &out);
+        }
+        free(t);
+    }
+    if (d) closedir(d);
+    if (out.n) {
+        struct list no = { 0 };
+        struct buf b = { 0 };
+        buf_puts(&b, "#!/bin/sh\n");
+        buf_add(&b, out.p, out.n);
+        db_put(".triggers", "run", (char *)b.p, b.n, 0755);
+        script(".triggers", "run", &no);
+        { char *x = dbdir(".triggers"); rmtree(x); free(x); }
+        free(b.p);
+    }
+    free(out.p); free(dir);
+}
+
 static int bsd_unpack(const struct pkg *p, const char *file, const char *stage, struct tar *ctl)
 {
     static const char *const meta[] = { "+COMPACT_MANIFEST", "+MANIFEST", "+MTREE_DIRS", "+DISPLAY" };
@@ -4499,6 +4745,9 @@ static int bsd_unpack(const struct pkg *p, const char *file, const char *stage, 
     t.dir = stage;
     in_open(r, fd, 0);
     do if (unpack_any(r, tar_out, &t) || t.bad) { say("%s: cannot unpack it", p->name); goto out; } while (!in_eof(r));
+    f = fmt("%s/+MANIFEST", stage);
+    { char *m = slurp(f, NULL); if (m) bsd_scripts(p->name, m, ctl); free(m); }
+    free(f);
     for (i = 0; i < 4; i++) { f = fmt("%s/%s", stage, meta[i]); unlink(f); free(f); }
     ok = 0;
 out:
@@ -4513,34 +4762,6 @@ static long id_of(const char *file, const char *name);
 /* ---- the AUR: its metadata dump is the index, a PKGBUILD is built with makepkg as nobody ---- */
 
 static void to_buf(void *ctx, const unsigned char *p, size_t n) { buf_add(ctx, p, n); }
-
-/* a JSON string at s (on its quote) into o, without newlines; returns what follows it */
-static const char *js_str(const char *s, struct buf *o)
-{
-    o->n = 0;
-    buf_add(o, "", 0);
-    for (s++; *s && *s != '"'; s++) {
-        char c = *s;
-        if (c == '\\' && s[1]) {
-            c = *++s;
-            if (c == 'u' && isxdigit(s[1]) && isxdigit(s[2]) && isxdigit(s[3]) && isxdigit(s[4])) {
-                char h[5] = { s[1], s[2], s[3], s[4], 0 }, u[3];
-                unsigned v = strtoul(h, NULL, 16);
-                s += 4;
-                if (v < 0x80) { c = v < 0x20 ? ' ' : v; buf_add(o, &c, 1); }
-                else if (v < 0x800) { u[0] = 0xc0 | v >> 6; u[1] = 0x80 | (v & 63); buf_add(o, u, 2); }
-                else if (v < 0xd800 || v > 0xdfff) { u[0] = 0xe0 | v >> 12; u[1] = 0x80 | (v >> 6 & 63); u[2] = 0x80 | (v & 63); buf_add(o, u, 3); }
-                continue;
-            }
-            if (c == 'n' || c == 't' || c == 'r' || c == 'b' || c == 'f') c = ' ';
-        }
-        if (c == '\n' || c == '\r') c = ' ';
-        buf_add(o, &c, 1);
-    }
-    return *s ? s + 1 : s;
-}
-
-static const char *js_ws(const char *s) { while (*s == ' ' || *s == '\n' || *s == '\r' || *s == '\t' || *s == ',') s++; return s; }
 
 static int sync_aur(int i)
 {
@@ -5453,21 +5674,6 @@ out:
 
 /* ---- FreeBSD and DragonFly: packagesite, a line of JSON a package ---- */
 
-static const char *js_skip(const char *s)
-{
-    int depth = 0;
-    if (*s == '"') { for (s++; *s && *s != '"'; s++) if (*s == '\\' && s[1]) s++; return *s ? s + 1 : s; }
-    if (*s == '{' || *s == '[') {
-        for (; *s; s++) {
-            if (*s == '"') { s = js_skip(s) - 1; continue; }
-            if (*s == '{' || *s == '[') depth++;
-            else if ((*s == '}' || *s == ']') && !--depth) return s + 1;
-        }
-        return s;
-    }
-    while (*s && *s != ',' && *s != '}' && *s != ']' && *s != '\n') s++;
-    return s;
-}
 
 static void bsd_entry(struct buf *b, const char *line)
 {
@@ -6253,7 +6459,7 @@ static int apply(const struct list *order, const struct list *want)
         if (!order->n && changed_dirs.n) {
             char *f = pending_file();
             puts("running the triggers a run before this one did not get to");
-            triggers(&changed_dirs);
+            triggers(&changed_dirs), bsd_triggers(&changed_dirs);
             unlink(f); free(f);
         }
     }
@@ -6312,7 +6518,7 @@ static int apply(const struct list *order, const struct list *want)
         pending_save();
     }
     run_waiting();
-    triggers(&changed_dirs);
+    triggers(&changed_dirs), bsd_triggers(&changed_dirs);
     after_run();
     {
         char *f = pending_file();
@@ -6680,7 +6886,8 @@ static void usage(void)
          "  -n  only say what would happen    -f  go on when files clash or something needs the package\n"
          "  -y  do not ask before installing or removing\n"
          "\n"
-         "on Noel mag works on / itself\n"
+         "on Noel mag works on / itself, and Linux distributions have a root each: with repos in /compat/NAME/etc/mag/repos,\n"
+         "mag install NAME:PKG installs there (arch:htop) and mag run NAME PROGRAM runs what has no launcher in /usr/local/bin\n"
          "/etc/mag/repos has one repo url a line, /etc/mag/keys the public keys they are signed with, /etc/mag/arch\n"
          "which builds to get (written on the first install, the machine's own if it is not there). A line \"crux URL\" is a\n"
          "CRUX port tree, like crux https://crux.nu/ports/crux-3.8/opt; its key, opt.pub, goes in /etc/mag/keys too.\n"
@@ -6704,7 +6911,7 @@ static void usage(void)
          "  openbsd URL                 cdn.openbsd.org/pub/OpenBSD/7.6/packages/amd64\n"
          "A deb or rpm installs when it is asked for by name (deb:NAME picks the repo) or as a file (mag install ./x.deb),\n"
          "alone: its dependencies are that system's names and its scripts are not run. FreeBSD's packages install like\n"
-         "any repo's, with their dependencies, checked against the packagesite's sums (their scripts are not run yet).\n"
+         "any repo's, with their dependencies, checked against the packagesite's sums; their scripts and triggers run too.\n"
          "The rest is listed for search and info; mag fetch gets the ebuild or the port's Makefile with its distfiles, checked against their sums.\n"
          "MAG_ROOT installs somewhere else than /, MAG_ARCH overrides the arch, MAG_FETCH is the download command, which gets a file and an url (curl, else wget, else ftp; plain http:// mag fetches itself)");
 }
@@ -6717,6 +6924,234 @@ static int called(const char *a0, const char *name)
     size_t l = strlen(a0), n = strlen(name);
     return l >= n && !strcmp(a0 + l - n, name) && (l == n || a0[l - n - 1] == '/');
 }
+
+#ifdef __FreeBSD__
+/* ---- Noel: the Linux families, each a root of its own in /compat ----
+ *
+ * a Linux distribution's packages want its libc, its shell and its names, which FreeBSD's would clash with. so every
+ * /compat/NAME with an etc/mag/repos is a root mag keeps like any other: NAME:PKG installs there, update, upgrade,
+ * search and list go through them all, and a program gets a launcher in /usr/local/bin if that name is free. */
+
+static const char fam_mark[] = "# made by mag for ";
+
+static struct list families(void)
+{
+    struct list l = { 0 };
+    DIR *d = *root ? NULL : opendir("/compat");
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char *f = fmt("/compat/%s/etc/mag/repos", e->d_name);
+        if (e->d_name[0] != '.' && exists(f)) push(&l, xstrdup(e->d_name));
+        free(f);
+    }
+    if (d) closedir(d);
+    qsort(l.v, l.n, sizeof *l.v, cmp_str);
+    return l;
+}
+
+/* the running mag's own file, kern.proc.pathname */
+static int self_path(char *b, size_t n)
+{
+    int mib[4] = { 1, 14, 12, -1 };
+    return sys6(202, (long)mib, 4, (long)b, (long)&n, 0, 0) < 0 ? -1 : (int)n;
+}
+
+/* mag itself on a family's root */
+static int fam_mag(const char *fam, const char *cmd, int n, char **a)
+{
+    char **av = xmalloc((n + 6) * sizeof *av), *r = fmt("/compat/%s", fam);
+    int k = 0, i;
+    pid_t pid;
+    av[k++] = xstrdup("mag");
+    if (yes) av[k++] = xstrdup("-y");
+    if (dry) av[k++] = xstrdup("-n");
+    if (force) av[k++] = xstrdup("-f");
+    av[k++] = xstrdup(cmd);
+    for (i = 0; i < n; i++) av[k++] = a[i];
+    av[k] = NULL;
+    fflush(stdout);
+    if ((pid = fork()) < 0) die("cannot fork");
+    if (!pid) {
+        char self[4096];
+        ssize_t l = self_path(self, sizeof self);
+        setenv("MAG_ROOT", r, 1);
+        if (l > 0) execv(self, av);
+        execvp("mag", av);
+        _exit(127);
+    }
+    i = wait_for(pid);
+    free(av); free(r);
+    return i;
+}
+
+/* what a family's programs see of the system: devices, /proc, /home, /tmp, the names of its users */
+static int fam_mounts(void)
+{
+    static const char sh[] =
+        "r=/compat/$1; m() { mount -p | awk -v d=\"$1\" '$2 == d { f = 1 } END { exit !f }'; }\n"
+        "for d in dev proc sys tmp home root etc run; do mkdir -p $r/$d; done\n"
+        "m $r/dev || mount -t nullfs /dev $r/dev\n"
+        "m $r/proc || mount -t linprocfs linprocfs $r/proc\n"
+        "m $r/sys || mount -t linsysfs linsysfs $r/sys\n"
+        "m $r/tmp || mount -t nullfs /tmp $r/tmp\n"
+        "m $r/root || mount -t nullfs /root $r/root\n"
+        "h=$(realpath /home); m $r/home || mount -t nullfs $h $r/home\n"
+        "mount -p | awk -v h=\"$h/\" 'index($2, h) == 1 { print $2 }' | while read d; do\n"
+        "    t=$r/home/${d#$h/}; m $t || mount -t nullfs $d $t; done\n"
+        "cp /etc/resolv.conf /etc/hosts /etc/localtime $r/etc/ 2>/dev/null\n"
+        "awk -F: '$3 >= 1000 && $3 < 65000' /etc/passwd | while IFS= read -r l; do\n"
+        "    grep -q \"^${l%%:*}:\" $r/etc/passwd 2>/dev/null || echo \"$l\" | sed 's|:[^:]*$|:/bin/sh|' >>$r/etc/passwd; done\n"
+        "exit 0\n";
+    struct list f = families();
+    int i, bad = 0;
+    for (i = 0; i < f.n; i++) {
+        pid_t pid = fork();
+        if (!pid) {
+            setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1);
+            execl("/bin/sh", "sh", "-c", sh, "sh", f.v[i], (char *)0);
+            _exit(127);
+        }
+        bad |= wait_for(pid);
+    }
+    list_free(&f);
+    return bad;
+}
+
+/* mag run NAME PROGRAM ARG...: inside a family's root, as whoever asks */
+static int fam_run(int n, char **a)
+{
+    char *r, cwd[4096];
+    int one = 1;
+    if (n < 2) { say("run what? mag run NAME PROGRAM ARG..."); return 1; }
+    r = fmt("/compat/%s", a[0]);
+    if (strchr(a[0], '/') || !exists(r)) die("there is no /compat/%s", a[0]);
+    if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "/");
+    /* a user may chroot once nothing setuid can work any more: PROC_NO_NEW_PRIVS_CTL, security.bsd.unprivileged_chroot */
+    if (geteuid()) sys4(544, 0, getpid(), 19, (long)&one);
+    if (chroot(r) < 0) die("chroot %s: %s%s", r, strerror(errno), geteuid() ? " (security.bsd.unprivileged_chroot must be 1)" : "");
+    if (chdir(cwd) < 0) chdir("/");
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    unsetenv("LD_LIBRARY_PATH");
+    execvp(a[1], a + 1);
+    fprintf(stderr, "%s: %s: %s\n", prog, a[1], strerror(errno));
+    return errno == ENOENT ? 127 : 126;
+}
+
+static int on_path(const char *b)
+{
+    static const char *const d[] = { "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/chamesle/bin" };
+    int i, r = 0;
+    for (i = 0; i < 7 && !r; i++) { char *f = fmt("%s/%s", d[i], b); struct stat st; r = lstat(f, &st) == 0; free(f); }
+    return r;
+}
+
+/* launchers for the programs of what was asked for by name; the ones whose program is gone go too */
+static void fam_links(void)
+{
+    struct list f = families(), all;
+    DIR *d;
+    struct dirent *e;
+    int i, j, k;
+    if ((d = opendir("/usr/local/bin"))) {
+        while ((e = readdir(d))) {
+            char *l = fmt("/usr/local/bin/%s", e->d_name), buf[512] = "", *m, *x;
+            int fd = open(l, O_RDONLY);
+            ssize_t n = fd < 0 ? 0 : read(fd, buf, sizeof buf - 1);
+            if (fd >= 0) close(fd);
+            buf[n > 0 ? n : 0] = 0;
+            if (n > 0 && (m = strstr(buf, fam_mark)) && (x = strstr(buf, "exec mag run "))) {
+                char fam[64], prg[400], *t;
+                if (sscanf(x, "exec mag run %63s %399s", fam, prg) == 2) {
+                    struct stat st;
+                    t = fmt("/compat/%s%s", fam, prg);
+                    if (lstat(t, &st) < 0) unlink(l);
+                    free(t);
+                }
+            }
+            free(l);
+        }
+        closedir(d);
+    }
+    for (i = 0; i < f.n; i++) {
+        char *r = fmt("/compat/%s", f.v[i]);
+        root = r;
+        all = db_all();
+        for (j = 0; j < all.n; j++) {
+            char *ex = db_get(all.v[j], "explicit");
+            struct list fs;
+            if (!ex) continue;
+            free(ex);
+            fs = db_read(all.v[j], "files");
+            for (k = 0; k < fs.n; k++) {
+                const char *p = fs.v[k], *b = strrchr(p, '/');
+                char *full, *l, *t;
+                struct stat st;
+                int bin = b && (!strncmp(p, "usr/bin/", 8) || !strncmp(p, "bin/", 4) || !strncmp(p, "usr/sbin/", 9) || !strncmp(p, "sbin/", 5));
+                if (!bin || strchr(p + (p[0] == 'u' ? 4 : 0), '/') != b || on_path(b + 1)) continue;
+                full = fmt("%s/%s", r, p);
+                if (lstat(full, &st) == 0 && (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_mode & 0111))) {
+                    l = fmt("/usr/local/bin/%s", b + 1);
+                    t = fmt("#!/bin/sh\n%s%s:%s\nexec mag run %s /%s \"$@\"\n", fam_mark, f.v[i], all.v[j], f.v[i], p);
+                    int fd = open(l, O_WRONLY | O_CREAT | O_EXCL, 0755);
+                    if (fd >= 0) { write(fd, t, strlen(t)); close(fd); printf("==> %s runs from %s\n", b + 1, f.v[i]); }
+                    free(l); free(t);
+                }
+                free(full);
+            }
+            list_free(&fs);
+        }
+        list_free(&all);
+        root = "";
+        free(r);
+    }
+    list_free(&f);
+}
+
+/* the families' share of a command. what is left of its arguments stays in a, *n of them; -1 if mag's own part goes on */
+static int fam_cmd(const char *cmd, int *n, char **a)
+{
+    struct list f;
+    int i, j, k = 0, rc = 0, had = 0;
+    if (*root) return -1;
+    if (!strcmp(cmd, "run")) return fam_run(*n, a);
+    if (!strcmp(cmd, "mounts")) return fam_mounts();
+    f = families();
+    for (i = 0; i < f.n; i++) {
+        size_t l = strlen(f.v[i]);
+        char **mine = xmalloc((*n + 1) * sizeof *mine);
+        int m = 0;
+        for (j = k = 0; j < *n; j++)
+            if (!strncmp(a[j], f.v[i], l) && a[j][l] == ':' && a[j][l + 1]) mine[m++] = a[j] + l + 1;
+            else a[k++] = a[j];
+        *n = k;
+        if (m) {
+            if (!had++ && (!strcmp(cmd, "install") || !strcmp(cmd, "add") || !strcmp(cmd, "build"))) fam_mounts();
+            rc |= fam_mag(f.v[i], cmd, m, mine);
+        }
+        free(mine);
+    }
+    list_free(&f);
+    if (had && !dry && strcmp(cmd, "info") && strcmp(cmd, "files") && strcmp(cmd, "fetch")) fam_links();
+    return had && !*n ? rc : -1;
+}
+
+/* after mag's own: update, upgrade, search and list go on through the families */
+static int fam_after(const char *cmd, int n, char **a)
+{
+    struct list f;
+    int i, rc = 0;
+    if (*root || (strcmp(cmd, "update") && strcmp(cmd, "upgrade") && strcmp(cmd, "search") && strcmp(cmd, "list"))) return 0;
+    f = families();
+    for (i = 0; i < f.n; i++) {
+        if (strcmp(cmd, "list")) printf("\n%s:\n", f.v[i]);
+        else { char *d = fmt("/compat/%s/var/lib/mag", f.v[i]); int e = exists(d); free(d); if (!e) continue; printf("\n%s:\n", f.v[i]); }
+        rc |= fam_mag(f.v[i], cmd, n, a) && strcmp(cmd, "search");
+    }
+    if (!dry && !strcmp(cmd, "upgrade") && f.n) fam_links();
+    list_free(&f);
+    return rc;
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -6758,6 +7193,9 @@ int main(int argc, char **argv)
         const char *cmd = argv[i++];
         int n = argc - i;
         char **a = argv + i;
+#ifdef __FreeBSD__
+        if ((rc = fam_cmd(cmd, &n, a)) >= 0) return rc;
+#endif
         if (strcmp(cmd, "list") && strcmp(cmd, "files") && strcmp(cmd, "owns") && strcmp(cmd, "remove") && strcmp(cmd, "del")
             && strcmp(cmd, "rdeps") && strcmp(cmd, "autoremove")) load_repos();
         else {
@@ -6781,6 +7219,9 @@ int main(int argc, char **argv)
         else if (!strcmp(cmd, "rdeps") && n == 1) rc = cmd_deps(a[0], 1);
         else if (!strcmp(cmd, "fetch") && n) rc = cmd_fetch(n, a);
         else { say("'%s' with %d argument%s makes no sense, mag help says what there is", cmd, n, n == 1 ? "" : "s"); return 1; }
+#ifdef __FreeBSD__
+        rc |= fam_after(cmd, n, a);
+#endif
     }
     fflush(stdout);
     return rc;

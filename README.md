@@ -57,8 +57,18 @@ FreeBSD's packages install like a repo of mag's own, with their dependencies, wh
     freebsd https://pkg.freebsd.org/FreeBSD:15:amd64/latest
 
 The packagesite is the index, and each package is checked against its sum there (blake2b-512, or sha256 on older
-sites). The scripts in a package are not run yet. The rest are listed for `search` and `info`; `mag fetch` gets an
+sites). Its scripts run, the Lua ones as the sh they amount to, and pkg's triggers after the last package. The rest are listed for `search` and `info`; `mag fetch` gets an
 ebuild or a port's Makefile with its distfiles, checked against their sums.
+
+On Noel a Linux distribution's packages live in a root of their own, with its libc and its names: every
+`/compat/NAME` with an `etc/mag/repos` is one, which mag keeps along with / itself.
+
+    mag install arch:htop        from /compat/arch's repos, with its dependencies; htop gets a launcher in /usr/local/bin
+    mag run alpine sh            a program inside one, as you, with your /home and /tmp
+    mag mounts                   mounts what they see of the system (winchester does at boot)
+
+`mag update`, `upgrade`, `search` and `list` go through all of them. `mag run` needs security.bsd.unprivileged_chroot=1
+for anyone but root.
 
 `MAG_ROOT` installs somewhere else than /, `MAG_ARCH` overrides the arch, `MAG_FETCH` is the download command.
 
