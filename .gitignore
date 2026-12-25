@@ -1,3 +1,4 @@
 mag
 *.o
 *.EFI
+mag-boot.*
