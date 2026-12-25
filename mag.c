@@ -9898,6 +9898,34 @@ static int kernel_single(int argc, char **argv)
  * Noel's boot: the modules, linprocfs on /proc (winchester reads
  * /proc/PID/stat), and the hardening knobs.
  */
+static int root_run(const char *a, const char *b, const char *c, const char *d, const char *e)
+{
+    pid_t pid = fork();
+    int st = 0;
+    if (!pid) { sigset_t m; sigemptyset(&m); sigprocmask(SIG_SETMASK, &m, 0); execl(a, a, b, c, d, e, (char *)0); _exit(127); }
+    while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return pid < 0 || !WIFEXITED(st) ? 126 : WEXITSTATUS(st);
+}
+
+/* after a power cut / is not clean, and the kernel leaves it read-only until it is. -p does what is safe, from the
+ * journal; when that is not enough -y, as nobody could log in to answer. ZFS needs none of it */
+static void root_check(void)
+{
+    struct statfs f;
+    const char *how[] = { "-p", "-y" };
+    int i, r, ext;
+    if (statfs("/", &f) < 0) return;
+    ext = !strcmp(f.f_fstypename, "ext2fs");
+    if (!ext && strcmp(f.f_fstypename, "ufs")) return;
+    for (i = 0; i < 2; i++) {
+        r = ext ? root_run("/usr/local/sbin/e2fsck", how[i], f.f_mntfromname, 0, 0) : root_run("/sbin/fsck_ffs", how[i], f.f_mntfromname, 0, 0);
+        if (ext ? r < 4 : r == 0) break;
+        w_say("%s: the check said %d", f.f_mntfromname, r);
+    }
+    /* what the check wrote is on the disk, and what the kernel read before that is old */
+    root_run("/sbin/mount", "-u", "-o", "reload", "/");
+}
+
 static void noel_boot(void)
 {
     static const char *mods[] = { "fdescfs", "linprocfs", "linsysfs", "acpi_ibm", "if_iwlwifi", 0 };
@@ -9910,6 +9938,7 @@ static void noel_boot(void)
     long r;
     int i;
 
+    if (!*R) root_check();
     /* the root as rw: the kernel may have mounted it read-only */
     if (!*R && mount("", "/", "", W_MS_REMOUNT, "") < 0) w_say("remount / rw: %s", strerror(errno));
     /* /etc/winchester/rc-host: /etc/rc runs as a service and does the rest, winchester only needs /proc and /run */
