@@ -7396,7 +7396,7 @@ static void usage(void)
          "  -y  do not ask before installing or removing\n"
          "\n"
          "on Noel mag works on / itself, and Linux distributions have a root each: with repos in /compat/NAME/etc/mag/repos,\n"
-         "mag install NAME:PKG installs there (arch:htop) and mag run NAME PROGRAM runs what has no launcher in /usr/local/bin\n"
+         "mag install NAME:PKG installs there (arch:htop) and mag run NAME PROGRAM runs what has no link in /usr/local/bin\n"
          "/etc/mag/repos has one repo url a line, /etc/mag/keys the public keys they are signed with, /etc/mag/arch\n"
          "which builds to get (written on the first install, the machine's own if it is not there). A line \"crux URL\" is a\n"
          "CRUX port tree, like crux https://crux.nu/ports/crux-3.8/opt; its key, opt.pub, goes in /etc/mag/keys too.\n"
@@ -7439,9 +7439,7 @@ static int called(const char *a0, const char *name)
  *
  * a Linux distribution's packages want its libc, its shell and its names, which FreeBSD's would clash with. so every
  * /compat/NAME with an etc/mag/repos is a root mag keeps like any other: NAME:PKG installs there, update, upgrade,
- * search and list go through them all, and a program gets a launcher in /usr/local/bin if that name is free. */
-
-static const char fam_mark[] = "# made by mag for ";
+ * search and list go through them all, and a program gets a link in /usr/local/bin if that name is free. */
 
 static struct list families(void)
 {
@@ -7493,28 +7491,29 @@ static int fam_mag(const char *fam, const char *cmd, int n, char **a)
     return i;
 }
 
-/* what a family's programs see of the system: devices, /proc, /home, /tmp, the names of its users */
+/* a family's programs are the kernel's business: one in /compat/NAME finds absolute paths there first, then in /, with
+ * /home, /tmp, /dev and the like always the real ones. what is left is /proc and /sys as Linux has them, the names of
+ * the users, and a /dev for the packages' scripts, which run in a chroot */
 static int fam_mounts(void)
 {
     static const char sh[] =
         "r=/compat/$1; m() { mount -p | awk -v d=\"$1\" '$2 == d { f = 1 } END { exit !f }'; }\n"
         /* Gentoo's /bin and the rest are links into /usr, which its installer makes and not a package */
         "[ $1 != gentoo ] || [ -e $r/bin ] || { mkdir -p $r/usr/bin $r/usr/lib $r/usr/lib64; ln -s bin $r/usr/sbin; ln -s usr/bin $r/bin; ln -s usr/bin $r/sbin; ln -s usr/lib $r/lib; ln -s usr/lib64 $r/lib64; }\n"
-        "for d in dev proc sys tmp home root etc run; do mkdir -p $r/$d; done\n"
-        /* a devfs of its own: reading a device through nullfs is ENXIO */
-        "mount -p | awk -v d=$r/dev '$2 == d && $3 == \"nullfs\" { f = 1 } END { exit !f }' && umount -f $r/dev\n"
+        "for d in dev proc sys tmp home root etc run var/run; do [ -e $r/$d ] || mkdir -p $r/$d; done; chmod 1777 $r/tmp\n"
+        /* what mag mounted when they ran in a chroot */
+        "mount -p | awk -v r=$r/ '$3 == \"nullfs\" && index($2, r) == 1 { print $2 }' | sort -r | while read d; do umount -f $d; done\n"
         "m $r/dev || { mount -t devfs devfs $r/dev; devfs -m $r/dev ruleset 10 2>/dev/null && devfs -m $r/dev rule applyset; }\n"
         "case $1 in openbsd|netbsd|dragonfly) kldload -nq bsdpers;; *)\n"
-        "m $r/proc || mount -t linprocfs linprocfs $r/proc\n"
-        "m $r/sys || mount -t linsysfs linsysfs $r/sys;; esac\n"
-        "m $r/tmp || mount -t nullfs /tmp $r/tmp\n"
-        "m $r/root || mount -t nullfs /root $r/root\n"
-        "h=$(realpath /home); m $r/home || mount -t nullfs $h $r/home\n"
-        "mount -p | awk -v h=\"$h/\" 'index($2, h) == 1 { print $2 }' | while read d; do\n"
-        "    t=$r/home/${d#$h/}; m $t || mount -t nullfs $d $t; done\n"
+        "    m $r/proc || mount -t linprocfs linprocfs $r/proc\n"
+        "    m $r/sys || mount -t linsysfs linsysfs $r/sys\n"
+        "    [ ! -d /dev/shm ] || m /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm\n"
+        "    [ -d $(sysctl -n compat.linux.emul_path)/usr/lib ] || [ ! -d $r/usr/lib ] || sysctl compat.linux.emul_path=$r >/dev/null;; esac\n"
         "cp /etc/resolv.conf /etc/hosts /etc/localtime $r/etc/ 2>/dev/null\n"
         "awk -F: '$3 >= 1000 && $3 < 65000' /etc/passwd | while IFS= read -r l; do\n"
         "    grep -q \"^${l%%:*}:\" $r/etc/passwd 2>/dev/null || echo \"$l\" | sed 's|:[^:]*$|:/bin/sh|' >>$r/etc/passwd; done\n"
+        /* their ld.so knows /usr/local/lib from a file OpenBSD's boot scripts make */
+        "[ $1 != openbsd ] || [ ! -x $r/sbin/ldconfig ] || $r/sbin/ldconfig $(for d in /usr/lib /usr/X11R6/lib /usr/local/lib; do [ -d $r$d ] && echo $d; done)\n"
         "exit 0\n";
     struct list f = families();
     int i, bad = 0;
@@ -7531,23 +7530,44 @@ static int fam_mounts(void)
     return bad;
 }
 
-/* mag run NAME PROGRAM ARG...: inside a family's root, as whoever asks */
+static const char *const fam_dirs[] = { "usr/bin", "bin", "usr/sbin", "sbin", "usr/local/bin", "usr/local/sbin", "usr/pkg/bin", "usr/pkg/sbin" };
+
+/* an absolute link inside a family, as Alpine's /bin/sh -> /bin/busybox, means the family's root and not ours: the file
+ * at the end of it. a path without one comes back as it is */
+static char *fam_real(const char *r, const char *path)
+{
+    char *p = xstrdup(path), b[4096], *s, *t;
+    struct stat st;
+    int i, abs = 0;
+    for (i = 0; i < 16 && lstat(p, &st) == 0 && S_ISLNK(st.st_mode); i++) {
+        ssize_t n = readlink(p, b, sizeof b - 1);
+        if (n <= 0) break;
+        b[n] = 0;
+        if (*b == '/') { t = strncmp(b, "/compat/", 8) ? fmt("%s%s", r, b) : xstrdup(b); abs = 1; }
+        else { s = strrchr(p, '/'); *s = 0; t = fmt("%s/%s", p, b); }
+        free(p); p = t;
+    }
+    if (!abs) { free(p); p = xstrdup(path); }
+    return p;
+}
+
+/* mag run NAME PROGRAM ARG...: that family's, when another's has the name on PATH */
 static int fam_run(int n, char **a)
 {
-    char *r, cwd[4096];
-    int one = 1;
+    char *r, *p;
+    int i;
     if (n < 2) { say("run what? mag run NAME PROGRAM ARG..."); return 1; }
     r = fmt("/compat/%s", a[0]);
     if (strchr(a[0], '/') || !exists(r)) die("there is no /compat/%s", a[0]);
-    if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "/");
-    /* a user may chroot once nothing setuid can work any more: PROC_NO_NEW_PRIVS_CTL, security.bsd.unprivileged_chroot */
-    if (geteuid()) sys4(544, 0, getpid(), 19, (long)&one);
-    if (chroot(r) < 0) die("chroot %s: %s%s", r, strerror(errno), geteuid() ? " (security.bsd.unprivileged_chroot must be 1)" : "");
-    if (chdir(cwd) < 0) chdir("/");
-    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
-    /* OpenBSD's ld.so knows /usr/local/lib from a file its boot scripts make */
-    if (!strcmp(a[0], "openbsd")) setenv("LD_LIBRARY_PATH", "/usr/local/lib:/usr/X11R6/lib", 1); else unsetenv("LD_LIBRARY_PATH");
-    execvp(a[1], a + 1);
+    errno = ENOENT;
+    if (*a[1] == '/') { p = fmt("%s%s", r, a[1]); execv(fam_real(r, p), a + 1); }
+    else for (i = 0; i < 8; i++) {
+        char *q = fmt("%s/%s/%s", r, fam_dirs[i], a[1]);
+        p = fam_real(r, q);
+        free(q);
+        if (!access(p, X_OK)) { execv(p, a + 1); break; }
+        free(p);
+    }
     fprintf(stderr, "%s: %s: %s\n", prog, a[1], strerror(errno));
     return errno == ENOENT ? 127 : 126;
 }
@@ -7560,7 +7580,8 @@ static int on_path(const char *b)
     return r;
 }
 
-/* launchers for the programs of what was asked for by name; the ones whose program is gone go too */
+/* a link in /usr/local/bin for the programs of what was asked for by name. the ones whose program is gone go, and so
+ * do the scripts mag made there before */
 static void fam_links(void)
 {
     struct list f = families(), all;
@@ -7569,19 +7590,19 @@ static void fam_links(void)
     int i, j, k;
     if ((d = opendir("/usr/local/bin"))) {
         while ((e = readdir(d))) {
-            char *l = fmt("/usr/local/bin/%s", e->d_name), buf[512] = "", *m, *x;
-            int fd = open(l, O_RDONLY);
-            ssize_t n = fd < 0 ? 0 : read(fd, buf, sizeof buf - 1);
-            if (fd >= 0) close(fd);
-            buf[n > 0 ? n : 0] = 0;
-            if (n > 0 && (m = strstr(buf, fam_mark)) && (x = strstr(buf, "exec mag run "))) {
-                char fam[64], prg[400], *t;
-                if (sscanf(x, "exec mag run %63s %399s", fam, prg) == 2) {
-                    struct stat st;
-                    t = fmt("/compat/%s%s", fam, prg);
-                    if (lstat(t, &st) < 0) unlink(l);
-                    free(t);
-                }
+            char *l = fmt("/usr/local/bin/%s", e->d_name), buf[512];
+            struct stat st;
+            ssize_t n;
+            if (lstat(l, &st) == 0 && S_ISLNK(st.st_mode)) {
+                n = readlink(l, buf, sizeof buf - 1);
+                buf[n > 0 ? n : 0] = 0;
+                if (!strncmp(buf, "/compat/", 8) && lstat(buf, &st) < 0) unlink(l);
+            } else if (S_ISREG(st.st_mode) && st.st_size < (off_t)sizeof buf) {
+                int fd = open(l, O_RDONLY);
+                n = fd < 0 ? 0 : read(fd, buf, sizeof buf - 1);
+                if (fd >= 0) close(fd);
+                buf[n > 0 ? n : 0] = 0;
+                if (strstr(buf, "# made by mag for ") && strstr(buf, "exec mag run ")) unlink(l);
             }
             free(l);
         }
@@ -7599,19 +7620,17 @@ static void fam_links(void)
             fs = db_read(all.v[j], "files");
             for (k = 0; k < fs.n; k++) {
                 const char *p = fs.v[k], *b = strrchr(p, '/');
-                char *full, *l, *t;
+                char *full, *l;
                 struct stat st;
-                static const char *const dirs[] = { "usr/bin", "bin", "usr/sbin", "sbin", "usr/local/bin", "usr/local/sbin", "usr/pkg/bin", "usr/pkg/sbin" };
                 int bin = 0, x;
-                for (x = 0; b && x < 8; x++) bin |= strlen(dirs[x]) == (size_t)(b - p) && !strncmp(p, dirs[x], b - p);
+                for (x = 0; b && x < 8; x++) bin |= strlen(fam_dirs[x]) == (size_t)(b - p) && !strncmp(p, fam_dirs[x], b - p);
                 if (!bin || on_path(b + 1)) continue;
                 full = fmt("%s/%s", r, p);
                 if (lstat(full, &st) == 0 && (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_mode & 0111))) {
                     l = fmt("/usr/local/bin/%s", b + 1);
-                    t = fmt("#!/bin/sh\n%s%s:%s\nexec mag run %s /%s \"$@\"\n", fam_mark, f.v[i], all.v[j], f.v[i], p);
-                    int fd = open(l, O_WRONLY | O_CREAT | O_EXCL, 0755);
-                    if (fd >= 0) { write(fd, t, strlen(t)); close(fd); printf("==> %s runs from %s\n", b + 1, f.v[i]); }
-                    free(l); free(t);
+                    char *real = fam_real(r, full);
+                    if (!symlink(real, l)) printf("==> %s is %s's\n", b + 1, f.v[i]);
+                    free(l); free(real);
                 }
                 free(full);
             }
@@ -7649,7 +7668,7 @@ static int fam_cmd(const char *cmd, int *n, char **a)
         free(mine);
     }
     list_free(&f);
-    if (had && !dry && strcmp(cmd, "info") && strcmp(cmd, "files") && strcmp(cmd, "fetch")) fam_links();
+    if (had && !dry && strcmp(cmd, "info") && strcmp(cmd, "files") && strcmp(cmd, "fetch")) { fam_mounts(); fam_links(); }
     return had && !*n ? rc : -1;
 }
 
@@ -7665,7 +7684,7 @@ static int fam_after(const char *cmd, int n, char **a)
         else { char *d = fmt("/compat/%s/var/lib/mag", f.v[i]); int e = exists(d); free(d); if (!e) continue; printf("\n%s:\n", f.v[i]); }
         rc |= fam_mag(f.v[i], cmd, n, a) && strcmp(cmd, "search");
     }
-    if (!dry && !strcmp(cmd, "upgrade") && f.n) fam_links();
+    if (!dry && !strcmp(cmd, "upgrade") && f.n) { fam_mounts(); fam_links(); }
     list_free(&f);
     return rc;
 }
