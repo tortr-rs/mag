@@ -7627,17 +7627,48 @@ static const char bwrap_sh[] =
     "[ ${#a[@]} -gt 0 ] || exit 1\n"
     "exec \"${a[@]}\"\n";
 
-static void fam_bwrap(const char *r)
+/* Arch leaves the session bus to systemd */
+static const char dbusl_sh[] =
+    "#!/bin/bash\n"
+    "# made by mag: nothing starts a session bus here before the first program that asks, so --autolaunch does; the rest is dbus's own\n"
+    "auto= bin= sh=\n"
+    "for o; do\n"
+    "\tcase $o in --autolaunch*) auto=1;; --binary-syntax) bin=1;; --sh-syntax) sh=1;; esac\n"
+    "done\n"
+    "[ \"$auto\" ] || exec \"$0.linux\" \"$@\"\n"
+    "umask 077\n"
+    "d=/tmp/.dbus-$UID; f=$d/${DISPLAY//[^a-zA-Z0-9.]/_}\n"
+    "mkdir -p \"$d\" && [ -O \"$d\" ] && [ ! -L \"$d\" ] || exit 1\n"
+    "exec 9>\"$f.lock\"; flock 9\n"
+    "{ read -r a; read -r p; } 2>/dev/null <\"$f\"\n"
+    "if [ -z \"$p\" ] || ! kill -0 \"$p\" 2>/dev/null; then\n"
+    "\t{ read -r a; read -r p; } < <(dbus-daemon --session --fork --print-address=1 --print-pid=1 9>&-)\n"
+    "\t[ \"$p\" ] || exit 1\n"
+    "\tprintf '%s\\n' \"$a\" \"$p\" >\"$f\"\n"
+    "fi\n"
+    "if [ \"$bin\" ]; then\n"
+    "\tprintf '%s\\0' \"$a\"\n"
+    "\tprintf \"\\\\x$(printf %02x $((p & 255)))\\\\x$(printf %02x $((p >> 8 & 255)))\\\\x$(printf %02x $((p >> 16 & 255)))\\\\x$(printf %02x $((p >> 24)))\"\n"
+    "\tprintf '\\0\\0\\0\\0\\0\\0\\0\\0'\n"
+    "else\n"
+    "\t[ \"$sh\" ] && q=\"'\" || q=\n"
+    "\techo \"DBUS_SESSION_BUS_ADDRESS=$q$a$q${sh:+;}\"; [ \"$sh\" ] && echo 'export DBUS_SESSION_BUS_ADDRESS;'\n"
+    "\techo \"DBUS_SESSION_BUS_PID=$p${sh:+;}\"\n"
+    "fi\n";
+
+/* text in place of a family's usr/bin/NAME, which stays beside it as NAME.linux if keep */
+static void fam_own(const char *r, const char *name, const char *text, int keep)
 {
-    char *f = fmt("%s/usr/bin/bwrap", r), *t = slurp(f, NULL), *n = fmt("%s.new", f), *sh = fmt("%s/usr/bin/bash", r);
+    char *f = fmt("%s/usr/bin/%s", r, name), *t = slurp(f, NULL), *n = fmt("%s.new", f), *o = fmt("%s.linux", f), *sh = fmt("%s/usr/bin/bash", r);
     int fd;
-    if (t && exists(sh) && strcmp(t, bwrap_sh) && (fd = open(n, O_WRONLY | O_CREAT | O_TRUNC, 0755)) >= 0) {
-        int ok = write(fd, bwrap_sh, sizeof bwrap_sh - 1) == (ssize_t)sizeof bwrap_sh - 1;
+    if (t && exists(sh) && strcmp(t, text) && (fd = open(n, O_WRONLY | O_CREAT | O_TRUNC, 0755)) >= 0) {
+        int ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
         fchmod(fd, 0755);
         close(fd);
+        if (ok && keep && strncmp(t, "#!/bin/bash\n# made by mag", 25)) ok = !rename(f, o);
         if (!ok || rename(n, f) < 0) unlink(n);
     }
-    free(f); free(t); free(n); free(sh);
+    free(f); free(t); free(n); free(o); free(sh);
 }
 
 /* a link in /usr/local/bin for the programs of what was asked for by name. the ones whose program is gone go, and so
@@ -7670,7 +7701,8 @@ static void fam_links(void)
     }
     for (i = 0; i < f.n; i++) {
         char *r = fmt("/compat/%s", f.v[i]);
-        fam_bwrap(r);
+        fam_own(r, "bwrap", bwrap_sh, 0);
+        fam_own(r, "dbus-launch", dbusl_sh, 1);
         root = r;
         all = db_all();
         for (j = 0; j < all.n; j++) {
