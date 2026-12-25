@@ -11964,6 +11964,78 @@ static void run(void)
     menu();
 }
 
+#ifndef MAG_BOOTTEST
+/* ---- what the kernel is told about the machine ---- */
+
+static void smbios_str(const u8 *s, int at, const char *name)
+{
+    const char *p = (const char *)s + s[1];
+    int k = at < s[1] ? s[at] : 0;
+    if (!k) return;
+    while (--k && *p) p += b_len(p) + 1;
+    if (*p) env_set(name, p);
+}
+
+static void smbios(const u8 *t, u32 len, int ver)
+{
+    static const struct { u8 type, at; const char *name; } s[] = {
+        { 0, 4, "smbios.bios.vendor" }, { 0, 5, "smbios.bios.version" }, { 0, 8, "smbios.bios.reldate" },
+        { 1, 4, "smbios.system.maker" }, { 1, 5, "smbios.system.product" }, { 1, 6, "smbios.system.version" }, { 1, 7, "smbios.system.serial" },
+        { 1, 0x19, "smbios.system.sku" }, { 1, 0x1a, "smbios.system.family" },
+        { 2, 4, "smbios.planar.maker" }, { 2, 5, "smbios.planar.product" }, { 2, 6, "smbios.planar.version" }, { 2, 7, "smbios.planar.serial" },
+        { 3, 4, "smbios.chassis.maker" }, { 3, 6, "smbios.chassis.version" }, { 3, 7, "smbios.chassis.serial" } };
+    const u8 *p = t, *e = t + len;
+    size_t i;
+    u32 seen = 0;
+    while (p + 4 <= e && p[1] >= 4) {
+        const u8 *q;
+        if (p[0] < 4 && !(seen >> p[0] & 1)) {
+            seen |= 1 << p[0];
+            for (i = 0; i < sizeof s / sizeof *s; i++) if (s[i].type == p[0]) smbios_str(p, s[i].at, s[i].name);
+            if (p[0] == 1 && p[1] >= 0x18) {
+                char b[40], *o = b;
+                const u8 *u = p + 8;
+                static const char w[] = { 3, 2, 1, 0, -1, 5, 4, -1, 7, 6, -1, 8, 9, -1, 10, 11, 12, 13, 14, 15 };
+                for (i = 0; i < sizeof w; i++) if (w[i] < 0) *o++ = '-'; else { b_hex(o, u[(int)w[i]], 2); o += 2; }
+                *o = 0;
+                env_set("smbios.system.uuid", b);
+            }
+        }
+        if (p[0] == 127) break;
+        for (q = p + p[1]; q + 1 < e && (q[0] || q[1]); q++) {}
+        p = q + 2;
+    }
+    { char b[16]; path3(b, sizeof b, b_dec(ver >> 8), ".", b_dec(ver & 255)); env_set("smbios.version", b); }
+}
+
+static void acpi(const u8 *r)
+{
+    char b[8];
+    env_hex("acpi.rsdp", (size_t)r);
+    env_set("acpi.revision", b_dec(r[15] ? r[15] : 1));
+    memcpy(b, r + 9, 6); b[6] = 0;
+    env_set("acpi.oem", b);
+    env_hex("acpi.rsdt", g32(r + 16));
+    if (r[15] >= 2) { env_hex("acpi.xsdt", g64(r + 24)); env_set("acpi.xsdt_length", b_dec(g32(r + 20))); }
+}
+
+/* the kernel's first page tables, in nine pages of pt: 4 GB as they are, and the last 2 GB on the kernel. gives a small
+ * stack in the tenth, whose first half has room for code */
+static u64 *tables(u64 *t)
+{
+    u64 *p3l = t + 512, *p3u = t + 1024, *p2 = t + 1536, *p2u = t + 1536 + 2048;
+    int i;
+    t[0] = (size_t)p3l | 3; t[511] = (size_t)p3u | 3;
+    for (i = 0; i < 4; i++) p3l[i] = (size_t)(p2 + 512 * i) | 3;
+    for (i = 0; i < 2048; i++) p2[i] = (u64)i << 21 | 0x83;
+    p3u[510] = (size_t)p2u | 3; p3u[511] = (size_t)(p2u + 512) | 3;
+    p2u[0] = 0x83;
+    for (i = 1; i < 1024; i++) p2u[i] = ((u64)(size_t)stage + ((u64)(i - 1) << 21)) | 0x83;
+    return t + 9 * 512 + 256;
+}
+
+#endif
+
 #ifdef MAG_EFI
 /* ---- UEFI ---- */
 
@@ -12230,74 +12302,13 @@ static u8 *machine_big(u8 *q, u8 *base) { md_put(&q, 0x8000 | 0x1004, mmap, (u32
 
 static void enter(u64 entry, u64 modulep, u64 kernend)
 {
-    u64 *p3l = pt + 512, *p3u = pt + 1024, *p2 = pt + 1536, *p2u = pt + 1536 + 2048, *sp = pt + 9 * 512 + 256;
+    u64 *sp = tables(pt);
     u8 *code = (u8 *)(pt + 9 * 512);
-    int i;
-    pt[0] = (UINTN)p3l | 3; pt[511] = (UINTN)p3u | 3;
-    for (i = 0; i < 4; i++) p3l[i] = (UINTN)(p2 + 512 * i) | 3;
-    for (i = 0; i < 2048; i++) p2[i] = (u64)i << 21 | 0x83;
-    p3u[510] = (UINTN)p2u | 3; p3u[511] = (UINTN)(p2u + 512) | 3;
-    p2u[0] = 0x83;
-    for (i = 1; i < 1024; i++) p2u[i] = ((u64)(UINTN)stage + ((u64)(i - 1) << 21)) | 0x83;
     sp[0] = entry; sp[1] = modulep << 32; sp[2] = kernend;
     /* cli; mov %rcx,%rsp; mov %rdx,%cr3; ret: from a page both page tables have in the same place */
     memcpy(code, "\xfa\x48\x89\xcc\x0f\x22\xda\xc3", 8);
     ((void (*)(u64 *, u64 *))code)(sp, pt);
     for (;;) {}
-}
-
-/* ---- what the kernel is told about the machine ---- */
-
-static void smbios_str(const u8 *s, int at, const char *name)
-{
-    const char *p = (const char *)s + s[1];
-    int k = at < s[1] ? s[at] : 0;
-    if (!k) return;
-    while (--k && *p) p += b_len(p) + 1;
-    if (*p) env_set(name, p);
-}
-
-static void smbios(const u8 *t, u32 len, int ver)
-{
-    static const struct { u8 type, at; const char *name; } s[] = {
-        { 0, 4, "smbios.bios.vendor" }, { 0, 5, "smbios.bios.version" }, { 0, 8, "smbios.bios.reldate" },
-        { 1, 4, "smbios.system.maker" }, { 1, 5, "smbios.system.product" }, { 1, 6, "smbios.system.version" }, { 1, 7, "smbios.system.serial" },
-        { 1, 0x19, "smbios.system.sku" }, { 1, 0x1a, "smbios.system.family" },
-        { 2, 4, "smbios.planar.maker" }, { 2, 5, "smbios.planar.product" }, { 2, 6, "smbios.planar.version" }, { 2, 7, "smbios.planar.serial" },
-        { 3, 4, "smbios.chassis.maker" }, { 3, 6, "smbios.chassis.version" }, { 3, 7, "smbios.chassis.serial" } };
-    const u8 *p = t, *e = t + len;
-    size_t i;
-    u32 seen = 0;
-    while (p + 4 <= e && p[1] >= 4) {
-        const u8 *q;
-        if (p[0] < 4 && !(seen >> p[0] & 1)) {
-            seen |= 1 << p[0];
-            for (i = 0; i < sizeof s / sizeof *s; i++) if (s[i].type == p[0]) smbios_str(p, s[i].at, s[i].name);
-            if (p[0] == 1 && p[1] >= 0x18) {
-                char b[40], *o = b;
-                const u8 *u = p + 8;
-                static const char w[] = { 3, 2, 1, 0, -1, 5, 4, -1, 7, 6, -1, 8, 9, -1, 10, 11, 12, 13, 14, 15 };
-                for (i = 0; i < sizeof w; i++) if (w[i] < 0) *o++ = '-'; else { b_hex(o, u[(int)w[i]], 2); o += 2; }
-                *o = 0;
-                env_set("smbios.system.uuid", b);
-            }
-        }
-        if (p[0] == 127) break;
-        for (q = p + p[1]; q + 1 < e && (q[0] || q[1]); q++) {}
-        p = q + 2;
-    }
-    { char b[16]; path3(b, sizeof b, b_dec(ver >> 8), ".", b_dec(ver & 255)); env_set("smbios.version", b); }
-}
-
-static void acpi(const u8 *r)
-{
-    char b[8];
-    env_hex("acpi.rsdp", (UINTN)r);
-    env_set("acpi.revision", b_dec(r[15] ? r[15] : 1));
-    memcpy(b, r + 9, 6); b[6] = 0;
-    env_set("acpi.oem", b);
-    env_hex("acpi.rsdt", g32(r + 16));
-    if (r[15] >= 2) { env_hex("acpi.xsdt", g64(r + 24)); env_set("acpi.xsdt_length", b_dec(g32(r + 20))); }
 }
 
 static void machine_env(void)
@@ -12335,4 +12346,303 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     return EFI_SUCCESS;
 }
 #endif /* MAG_EFI */
+
+#ifdef MAG_BIOS
+/* ---- BIOS ----
+ *
+ * two things in one image: the disk's first sector, which finds the freebsd-boot partition of the GPT and loads it at
+ * 0x7c00, and what is in that partition, this program. it runs in 32-bit mode without paging and drops to real mode
+ * for each BIOS call. below 1 MB: 0x7000 the real mode stack, 0x7c00 the program, 0x6fff0 its stack, 0x70000 a
+ * buffer the BIOS can reach */
+
+__asm__(
+".section .mbr,\"awx\"\n.code16\n"
+"   cli; xorw %ax,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%ss; movw $0x7c00,%sp; cld\n"
+"   movw $0x7c00,%si; movw $0x600,%di; movw $256,%cx; rep movsw; ljmp $0,$m1\n"
+"m1: sti; testb $0x80,%dl; jnz 1f; movb $0x80,%dl\n"
+"1:  movb %dl,0x5ff\n"
+"   movl $1,%ebx; movw $0x800,%di; call mread\n"            /* the GPT's header */
+"   cmpl $0x20494645,0x800; jne mfail\n"                    /* "EFI " */
+"   movl 0x848,%ebx; movl 0x850,%ebp\n"                     /* where its entries are, how many */
+"2:  movw $0x800,%di; pushw %di; call mread; popw %si; incl %ebx\n"
+"3:  cmpl $0x83bd6b9d,(%si); jne 4f; cmpl $0x11dc7f41,4(%si); je mfound\n"
+"4:  decl %ebp; jz mfail; addw $128,%si; cmpw $0xa00,%si; jb 3b; jmp 2b\n"
+"mfound: movl 32(%si),%ebx; movl 40(%si),%ebp; subl %ebx,%ebp; incl %ebp\n"
+"   cmpl $768,%ebp; jbe 5f; movl $768,%ebp\n"               /* up to 0x67c00 */
+"5:  movw $0x7c0,%ax\n"
+"6:  movw %ax,%es; pushw %ax; xorw %di,%di; call mreades; popw %ax; addw $32,%ax; incl %ebx; decl %ebp; jnz 6b\n"
+"   movb 0x5ff,%dl; ljmp $0,$0x7c00\n"
+"mread: pushw %ds; popw %es\n"
+"mreades: pushal; pushl $0; pushl %ebx; pushw %es; pushw %di; pushw $1; pushw $16; movw %sp,%si\n"
+"   movb $0x42,%ah; movb 0x5ff,%dl; int $0x13; jc mfail; addw $16,%sp; popal; ret\n"
+"mfail: movw $mmsg,%si\n"
+"7:  lodsb; testb %al,%al; jz 8f; movw $7,%bx; movb $0x0e,%ah; int $0x10; jmp 7b\n"
+"8:  hlt; jmp 8b\n"
+"mmsg: .asciz \"mag-boot: this disk has no boot partition\"\n"
+
+".section .start,\"awx\"\n.code16\n.globl start16\n"
+"start16: cli; xorw %ax,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%ss; movw $0x7000,%sp; cld\n"
+"   movb %dl,b_drive\n"
+"   movw $0x2401,%ax; int $0x15; inb $0x92,%al; orb $2,%al; andb $0xfe,%al; outb %al,$0x92\n"
+"   cli; lgdt b_gdtr; movl %cr0,%eax; orl $1,%eax; movl %eax,%cr0; ljmpl $8,$1f\n"
+".code32\n"
+"1:  movw $16,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%fs; movw %ax,%gs; movw %ax,%ss; movl $0x6fff0,%esp\n"
+"   movl $__bss_start,%edi; movl $__bss_end,%ecx; subl %edi,%ecx; xorl %eax,%eax; rep stosb\n"
+"   call bios_main\n"
+"2:  hlt; jmp 2b\n"
+/* a BIOS call: the registers go in and come back in b_reg */
+".globl b_int\n"
+"b_int: pushal; pushfl; sidt b_idt; movl %esp,b_esp; ljmp $24,$1f\n"
+".code16\n"
+"1:  movw $32,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%ss; movl %cr0,%eax; andl $0xfffffffe,%eax; movl %eax,%cr0; ljmp $0,$2f\n"
+"2:  xorw %ax,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%fs; movw %ax,%gs; movw %ax,%ss; movl $0x7000,%esp; lidt b_ivt\n"
+"   movb b_num_,%al; movb %al,3f+1\n"
+"   movw b_reg+24,%es; movl b_reg+4,%ebx; movl b_reg+8,%ecx; movl b_reg+12,%edx; movl b_reg+16,%esi; movl b_reg+20,%edi; movl b_reg,%eax\n"
+"   jmp 4f\n"                   /* the processor has to see the new number */
+"4:  sti\n"
+"3:  int $0\n"
+"   cli; pushfl; pushw %ds; pushw $0; popw %ds; movl %eax,b_reg; movl %ebx,b_reg+4; movl %ecx,b_reg+8; movl %edx,b_reg+12; movl %esi,b_reg+16; movl %edi,b_reg+20\n"
+"   movw %es,b_reg+24; popw %ax; popl %eax; movl %eax,b_reg+28; cld\n"
+"   lgdt b_gdtr; movl %cr0,%eax; orl $1,%eax; movl %eax,%cr0; ljmpl $8,$5f\n"
+".code32\n"
+"5:  movw $16,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%fs; movw %ax,%gs; movw %ax,%ss; movl b_esp,%esp; lidt b_idt; popfl; popal; ret\n"
+/* the kernel wants 64-bit mode: b_pt is its first page table, b_sp its first stack */
+".globl b_long\n"
+"b_long: cli; movl %cr4,%eax; orl $0x20,%eax; movl %eax,%cr4; movl b_pt,%eax; movl %eax,%cr3\n"
+"   movl $0xc0000080,%ecx; rdmsr; orl $0x100,%eax; wrmsr; movl %cr0,%eax; orl $0x80000000,%eax; movl %eax,%cr0\n"
+"   movl b_sp,%ebx; ljmp $40,$6f\n"
+"6:  .byte 0x89,0xdc,0xc3\n"    /* mov %ebx,%esp; ret, in 64-bit mode */
+".globl b_drive, b_reg, b_num_, b_pt, b_sp\n"
+"b_drive: .byte 0\nb_num_: .byte 0\n.balign 4\nb_reg: .fill 8,4,0\nb_esp: .long 0\nb_pt: .long 0\nb_sp: .long 0\n"
+"b_ivt: .word 0x3ff\n.long 0\nb_idt: .word 0\n.long 0\n"
+".balign 8\nb_gdt: .quad 0, 0x00cf9a000000ffff, 0x00cf92000000ffff, 0x00009a000000ffff, 0x000092000000ffff, 0x00af9a000000ffff\n"
+"b_gdtr: .word 47\n.long b_gdt\n"
+".text\n");
+
+extern u8 b_drive, b_num_;
+extern u32 b_pt, b_sp;
+extern struct { u32 ax, bx, cx, dx, si, di, es, fl; } b_reg;
+void b_int(void);
+void b_long(void) __attribute__((noreturn));
+
+#define LOW ((u8 *)0x70000)
+static int bios(int n) { b_num_ = n; b_int(); return b_reg.fl & 1; }
+
+static int attr = 7;
+static void put(const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '\n') { b_reg.ax = 0x0e0d; b_reg.bx = 7; bios(0x10); }
+        else if (attr != 7) { b_reg.ax = 0x0900 | (u8)*s; b_reg.bx = attr; b_reg.cx = 1; bios(0x10); }
+        b_reg.ax = 0x0e00 | (u8)*s; b_reg.bx = attr & 0xff; bios(0x10);
+    }
+}
+static void color(int sel) { attr = sel ? 0x1f : 7; }
+static void cls(void) { attr = 7; b_reg.ax = 3; bios(0x10); }
+static u32 ticks(void) { b_reg.ax = 0; bios(0x1a); return b_reg.cx << 16 | (b_reg.dx & 0xffff); }
+
+static int getkey(long ms)
+{
+    u32 t0 = ticks();
+    for (;;) {
+        b_reg.ax = 0x100;
+        bios(0x16);
+        if (!(b_reg.fl & 0x40)) {
+            int c, s;
+            b_reg.ax = 0;
+            bios(0x16);
+            c = b_reg.ax & 0xff; s = b_reg.ax >> 8 & 0xff;
+            if (c && c != 0xe0) return c < 128 ? c : '?';
+            if (s == 0x48) return K_UP;
+            if (s == 0x50) return K_DOWN;
+            continue;
+        }
+        if (ms >= 0) {
+            u32 t = ticks();
+            if (t < t0) t0 = 0;         /* midnight */
+            if ((t - t0) * 55 >= (u32)ms) return 0;
+        }
+    }
+}
+
+static void reboot(int off)
+{
+    if (off) { b_reg.ax = 0x5301; b_reg.bx = 0; bios(0x15); b_reg.ax = 0x530e; b_reg.bx = 0; b_reg.cx = 0x102; bios(0x15); b_reg.ax = 0x5307; b_reg.bx = 1; b_reg.cx = 3; bios(0x15); }
+    *(volatile u16 *)0x472 = 0x1234;
+    __asm__ volatile("outb %b0,$0x64" :: "a"(0xfe));
+    for (;;) __asm__("hlt");
+}
+
+static int disk_io(struct disk *d, u64 lba, u32 n, void *buf)
+{
+    u8 *b = buf, *p = (u8 *)0x6000;     /* the packet, under the real mode stack */
+    while (n) {
+        u32 k = 0xf000u >> d->shift, try;
+        if (k > n) k = n;
+        for (try = 0; ; try++) {
+            memset(p, 0, 16);
+            p[0] = 16; p[2] = (u8)k; p[6] = 0; p[7] = 0x70; memcpy(p + 8, &lba, 8);
+            b_reg.ax = 0x4200; b_reg.dx = (u32)(size_t)d->h; b_reg.si = 0x6000;
+            if (!bios(0x13)) break;
+            if (try == 3) return -1;
+            b_reg.ax = 0; b_reg.dx = (u32)(size_t)d->h; bios(0x13);
+        }
+        memcpy(b, LOW, k << d->shift);
+        b += k << d->shift; lba += k; n -= k;
+    }
+    return 0;
+}
+
+static void find_disks(void)
+{
+    u8 *p = (u8 *)0x6000;
+    int i;
+    for (i = 0x80; i < 0x90 && ndisks < B_MAXDISK; i++) {
+        struct disk *d = &disks[ndisks];
+        u32 ss;
+        b_reg.ax = 0x4100; b_reg.bx = 0x55aa; b_reg.dx = i;
+        if (bios(0x13) || (b_reg.bx & 0xffff) != 0xaa55) continue;
+        memset(p, 0, 80); p[0] = 30;
+        b_reg.ax = 0x4800; b_reg.dx = i; b_reg.si = 0x6000;
+        if (bios(0x13)) continue;
+        ss = g16(p + 24);
+        if (ss < 512 || ss > 4096 || ss & (ss - 1)) ss = 512;
+        for (d->shift = 9; 1u << d->shift < ss; d->shift++) {}
+        d->h = (void *)i; d->n = g64(p + 16); d->unit = i;
+        if (!d->n) d->n = (u64)1 << 48;
+        d->first = i == b_drive;
+        ndisks++;
+    }
+}
+
+/* memory: the kernel goes up from 2 MB in the piece that starts there, everything else comes down from its end */
+static u8 smap[64 * 20];
+static u32 nsmap, heap_lo;
+static void find_memory(void)
+{
+    u32 k = 0, i;
+    do {
+        b_reg.ax = 0xe820; b_reg.bx = k; b_reg.cx = 20; b_reg.dx = 0x534d4150; b_reg.es = 0; b_reg.di = 0x6000;
+        if (bios(0x15) || b_reg.ax != 0x534d4150) break;
+        memcpy(smap + 20 * nsmap++, (u8 *)0x6000, 20);
+        k = b_reg.bx;
+    } while (k && nsmap < 64);
+    for (i = 0; i < nsmap; i++) {
+        u64 at = g64(smap + 20 * i), len = g64(smap + 20 * i + 8);
+        if (g32(smap + 20 * i + 16) != 1 || at > X0 || at + len <= X0) continue;
+        heap_lo = at + len > 0xfff00000u ? 0xfff00000u : (u32)(at + len) & ~4095u;
+    }
+}
+static u32 stage_hi;
+static void *balloc(u64 n)
+{
+    u32 k = (u32)up(n ? n : 1, n < 4096 ? 16 : 4096), at;
+    if (n >> 31 || heap_lo < (stage_hi ? stage_hi : (u32)X0) + k) return 0;
+    at = heap_lo - k;
+    if (n >= 4096) at &= ~4095u;
+    heap_lo = at;
+    return memset((void *)at, 0, (size_t)n);
+}
+static void bfree(void *p, u64 n) { if (p && (u32)p == heap_lo) heap_lo += (u32)up(n ? n : 1, n < 4096 ? 16 : 4096); }
+
+static u64 stage_alloc(u64 n)
+{
+    if (heap_lo < (u32)X0 + n + 0x100000) return 0;
+    stage = (u8 *)(u32)X0;
+    stage_hi = (u32)(X0 + n);
+    return n;
+}
+
+static void logo(void)
+{
+    static const char *const c[] = { "      ______________________", "    /  ____________________/", "  /  /  __________________/", " /  /  / ________________/",
+        "|  |  | |", "|  |  | |", " \\  \\  \\ ______________", "  \\  \\  _______________/", "    \\  ________________/", "      \\_______________/" };
+    int i;
+    for (i = 0; i < 10; i++) { b_reg.ax = 0x200; b_reg.bx = 0; b_reg.dx = (i + 3) << 8 | 48; bios(0x10); put(c[i]); }
+    b_reg.ax = 0x200; b_reg.bx = 0; b_reg.dx = 17 << 8; bios(0x10);
+}
+
+static void chain(struct bentry *e) { (void)e; }
+
+/* a linear screen through VESA, as big as the monitor likes and at most 1920 wide; without one the kernel has VGA's */
+static void screen_md(struct bfile *k)
+{
+    struct { u64 addr, size; u32 h, w, stride, r, g, b, x, bpp; } fb;
+    static u16 modes[256];
+    u8 *v = LOW, *m = LOW + 1024;
+    u32 i, n, w, h, ww = 1024, wh = 768, best = 0, bw = 0;
+    const char *t = env_get("screen.textmode");
+    if (t && *t == '1') return;
+    memset(v, 0, 512); memcpy(v, "VBE2", 4);
+    b_reg.ax = 0x4f00; b_reg.es = 0x7000; b_reg.di = 0; bios(0x10);
+    if ((b_reg.ax & 0xffff) != 0x4f || memcmp(v, "VESA", 4) || g16(v + 4) < 0x200) return;
+    { u16 *l = (u16 *)((u32)g16(v + 16) * 16 + g16(v + 14)); for (n = 0; n < 256 && l[n] != 0xffff; n++) modes[n] = l[n]; }
+    memset(m, 0, 128);
+    b_reg.ax = 0x4f15; b_reg.bx = 1; b_reg.cx = b_reg.dx = 0; b_reg.es = 0x7000; b_reg.di = 1024; bios(0x10);
+    if ((b_reg.ax & 0xffff) == 0x4f && m[1] == 0xff && m[54]) { ww = m[56] | (m[58] & 0xf0) << 4; wh = m[59] | (m[61] & 0xf0) << 4; }
+    if (ww < 640 || ww > 1920) { ww = 1024; wh = 768; }
+    for (i = 0; i < n; i++) {
+        b_reg.ax = 0x4f01; b_reg.cx = modes[i]; b_reg.es = 0x7000; b_reg.di = 1024; bios(0x10);
+        if ((b_reg.ax & 0xffff) != 0x4f || (g16(m) & 0x99) != 0x99 || m[25] != 32 || m[27] != 6) continue;
+        w = g16(m + 18); h = g16(m + 20);
+        if (w <= ww && h <= wh && w * h > bw) { bw = w * h; best = modes[i]; }
+    }
+    if (!best) return;
+    b_reg.ax = 0x4f01; b_reg.cx = best; b_reg.es = 0x7000; b_reg.di = 1024; bios(0x10);
+    memset(&fb, 0, sizeof fb);
+    fb.addr = g32(m + 40); fb.w = g16(m + 18); fb.h = g16(m + 20); fb.bpp = 32;
+    n = g16(v + 4) >= 0x300 && g16(m + 50) ? g16(m + 50) : g16(m + 16);
+    fb.stride = n / 4; fb.size = (u64)n * fb.h;
+    fb.r = 0xffu << m[32]; fb.g = 0xffu << m[34]; fb.b = 0xffu << m[36]; fb.x = ~(fb.r | fb.g | fb.b);
+    b_reg.ax = 0x4f02; b_reg.bx = best | 0x4000; bios(0x10);
+    if ((b_reg.ax & 0xffff) == 0x4f) md_add(k, 0x1007, &fb, sizeof fb);
+}
+
+static u64 *pt;
+static int machine_md(struct bfile *k)
+{
+    if (!pt && !(pt = balloc(10 * 4096))) return -1;
+    screen_md(k);
+    return 0;
+}
+static u8 *machine_big(u8 *q, u8 *base) { md_put(&q, 0x8000 | 0x1001, smap, nsmap * 20, base); return q; }
+
+static void enter(u64 entry, u64 modulep, u64 kernend)
+{
+    u64 *sp = tables(pt);
+    sp[0] = entry; sp[1] = modulep << 32; sp[2] = kernend;
+    b_pt = (u32)pt; b_sp = (u32)sp;
+    b_long();
+}
+
+static void machine_env(void)
+{
+    u32 ebda = (u32)*(volatile u16 *)0x40e << 4, a, i;
+    u8 s;
+    const u8 *r = 0;
+    for (a = ebda >= 0x80000 && ebda < 0xa0000 ? ebda : 0xe0000; a < 0x100000 && !r; a += 16) {
+        if (a >= ebda + 1024 && a < 0xe0000) a = 0xe0000;
+        if (memcmp((u8 *)a, "RSD PTR ", 8)) continue;
+        for (s = 0, i = 0; i < 20; i++) s += ((u8 *)a)[i];
+        if (!s) r = (u8 *)a;
+    }
+    if (r) acpi(r);
+    for (a = 0xf0000; a < 0x100000; a += 16)
+        if (!memcmp((u8 *)a, "_SM_", 4)) { const u8 *m = (u8 *)a; env_hex("hint.smbios.0.mem", a); smbios((u8 *)g32(m + 0x18), g16(m + 0x16), m[6] << 8 | m[7]); return; }
+    for (a = 0xf0000; a < 0x100000; a += 16)
+        if (!memcmp((u8 *)a, "_SM3_", 5)) { const u8 *m = (u8 *)a; env_hex("hint.smbios.0.mem", a); smbios((u8 *)(u32)g64(m + 0x10), g32(m + 0xc), m[7] << 8 | m[8]); return; }
+}
+
+void bios_main(void)
+{
+    u32 a, b, c, d;
+    find_memory();
+    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000));
+    if (a >= 0x80000001) __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001)); else d = 0;
+    if (!(d >> 29 & 1)) { put("mag-boot: this processor is 32-bit, and this Chamesle is for 64-bit ones\n"); for (;;) __asm__("hlt"); }
+    if (heap_lo < 0x8000000) { put("mag-boot: not enough memory\n"); for (;;) __asm__("hlt"); }
+    find_disks();
+    run();
+}
+#endif /* MAG_BIOS */
 #endif /* MAG_BOOT */
