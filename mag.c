@@ -6072,6 +6072,20 @@ out:
 
 /* ---- the BSDs' own packages: a .tgz whose +CONTENTS says where its files go ---- */
 
+/* OpenBSD's are several gzip streams one after the other */
+static int streams_unpack(const char *file, struct tar *t)
+{
+    int fd = open(file, O_RDONLY), bad;
+    struct in *r;
+    if (fd < 0) return -1;
+    r = xmalloc(sizeof *r);
+    in_open(r, fd, 0);
+    do bad = unpack_any(r, tar_out, t); while (!bad && !t->bad && !in_eof(r));
+    free(r);
+    close(fd);
+    return bad || t->bad || t->left ? -1 : 0;
+}
+
 static char *tar_text(const char *file, const char *name)
 {
     struct tar t;
@@ -6079,7 +6093,7 @@ static char *tar_text(const char *file, const char *name)
     char *s = NULL;
     memset(&t, 0, sizeof t);
     t.keep = name;
-    if (!unpack_file(file, tar_out, &t) && (e = tar_find(&t, name))) s = xstrndup((char *)e->data.p, e->data.n);
+    if (!streams_unpack(file, &t) && (e = tar_find(&t, name))) s = xstrndup((char *)e->data.p, e->data.n);
     tar_free(&t);
     return s;
 }
@@ -6126,7 +6140,7 @@ static int set_unpack(const char *name, const char *file, const char *stage)
     int i, bad;
     memset(&t, 0, sizeof t);
     t.dir = stage;
-    bad = unpack_file(file, tar_out, &t) || t.bad;
+    bad = streams_unpack(file, &t);
     tar_free(&t);
     if (bad) { say("%s: cannot unpack it", name); return -1; }
     for (i = 0; i < 7; i++) { char *f = fmt("%s/%s", stage, no[i]); rmtree(f); free(f); }
@@ -6154,7 +6168,7 @@ static int tgz_unpack(const struct pkg *p, const char *file, const char *stage, 
     dir = fmt("%s%s", stage, pre);
     mkpath(dir, 0755);
     t.dir = dir;
-    if (unpack_file(file, tar_out, &t) || t.bad) { say("%s: cannot unpack it", p->name); goto out; }
+    if (streams_unpack(file, &t)) { say("%s: cannot unpack it", p->name); goto out; }
     if ((d = opendir(dir))) {
         while ((e = readdir(d))) if (*e->d_name == '+') { from = fmt("%s/%s", dir, e->d_name); if (lstat(from, &st) == 0 && S_ISREG(st.st_mode)) unlink(from); free(from); }
         closedir(d);
@@ -6178,13 +6192,14 @@ static int tgz_unpack(const struct pkg *p, const char *file, const char *stage, 
                 && strncmp(line, "@shell", 6) && strncmp(line, "@file", 5) && strncmp(line, "@info", 5) && strncmp(line, "@rcscript", 9) && strncmp(line, "@static-lib", 11))) continue;
             f++;
         }
-        if (!*f || f[strlen(f) - 1] == '/') continue;
+        if (!*f || *f == '+' || f[strlen(f) - 1] == '/') continue;
         if (*f == '/') f++;
         from = fmt("%s/%s", dir, f);
         if (strcmp(cwd, pre)) {
             to = fmt("%s%s/%s", stage, !strcmp(cwd, "/") ? "" : cwd, f);
             if (lstat(from, &st) == 0) { mkparent(to); rename(from, to); free(from); from = to; } else free(to);
         }
+        if (lstat(from, &st) < 0) { say("%s: %s is not in the package", p->name, f); free(from); goto out; }
         free(last); last = from;
     }
     /* pkgsrc's: "# FILE: /usr/pkg/etc/x c /usr/pkg/share/examples/x 0644" */
