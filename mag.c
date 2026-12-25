@@ -6620,6 +6620,9 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
         else if (o && strcmp(o, p->name) && !has(planned, o)) { if (bad < 5) say("%s wants /%s, which %s has", p->name, files.v[i], o); bad++; }
         else if (!o && exists(full) && !in_etc(files.v[i]) && !(lstat(full, &st) == 0 && S_ISLNK(st.st_mode))) {
             char *from = fmt("%s/%s", stage, files.v[i]);
+            struct stat fs;
+            /* an empty directory where the package has a link or a file, like Arch's /var/run, is nobody's */
+            if (S_ISDIR(st.st_mode) && !lstat(from, &fs) && !S_ISDIR(fs.st_mode) && !rmdir(full)) { free(from); free(full); continue; }
             if (!same_file(from, full)) { if (bad < 5) say("%s wants /%s, which is there already and is different", p->name, files.v[i]); bad++; }
             free(from);
         }
@@ -7580,6 +7583,63 @@ static int on_path(const char *b)
     return r;
 }
 
+/* a container is not for here: programs run beside each other. a family's bwrap, which Steam and others insist on, is
+ * this one, which finds the program among its options and runs it */
+static const char bwrap_sh[] =
+    "#!/bin/bash\n"
+    "# made by mag: on Noel a program runs beside the others and not in a container, so this bwrap only finds the command\n"
+    "a=(\"$@\") b=() env=() cd=\n"
+    "while [ ${#a[@]} -gt 0 ]; do\n"
+    "\to=${a[0]}\n"
+    "\tcase $o in\n"
+    "\t--args) mapfile -d '' -t x <&\"${a[1]}\"; a=(\"${x[@]}\" \"${a[@]:2}\"); continue;;\n"
+    "\t--version) echo \"bubblewrap 0.13.1\"; exit 0;;\n"
+    "\t--setenv) case ${a[1]} in LD_*|PATH) ;; *) export \"${a[1]}=${a[2]}\";; esac; n=3;;\n"
+    "\t--unsetenv) case ${a[1]} in LD_*|PATH) ;; *) unset \"${a[1]}\";; esac; n=2;;\n"
+    "\t--bind|--bind-try|--dev-bind|--dev-bind-try|--ro-bind|--ro-bind-try) b+=(\"${a[2]}\" \"${a[1]}\"); n=3;;\n"
+    "\t--symlink|--file|--bind-data|--ro-bind-data|--chmod|--bind-fd|--ro-bind-fd) n=3;;\n"
+    "\t--overlay) n=4;;\n"
+    "\t--chdir) cd=${a[1]}; n=2;;\n"
+    "\t--unshare-*|--share-net|--die-with-parent|--as-pid-1|--new-session|--clearenv|--disable-userns|--assert-userns-disabled|--level-prefix) n=1;;\n"
+    "\t--) a=(\"${a[@]:1}\"); break;;\n"
+    "\t--*) n=2;;\n"
+    "\t*) break;;\n"
+    "\tesac\n"
+    "\ta=(\"${a[@]:n}\")\n"
+    "done\n"
+    "# a name inside the container, as the file it was bound from\n"
+    "real() {\n"
+    "\tr=$1; l=0; i=0\n"
+    "\twhile [ $i -lt ${#b[@]} ]; do\n"
+    "\t\td=${b[i]%/}\n"
+    "\t\tcase $1/ in \"$d\"/*) [ ${#d} -gt $l ] && { l=${#d}; r=${b[i+1]%/}${1#\"$d\"}; };; esac\n"
+    "\t\ti=$((i + 2))\n"
+    "\tdone\n"
+    "\t[ -e \"$r\" ] || r=$1\n"
+    "}\n"
+    "case ${a[0]} in\n"
+    "*/pv-adverb)\t# Steam's helper inside the container; the program is behind its --\n"
+    "\twhile [ ${#a[@]} -gt 0 ] && [ \"${a[0]}\" != -- ]; do a=(\"${a[@]:1}\"); done\n"
+    "\ta=(\"${a[@]:1}\");;\n"
+    "esac\n"
+    "case ${a[0]} in /*) real \"${a[0]}\"; a[0]=$r;; esac\n"
+    "[ -z \"$cd\" ] || { real \"$cd\"; cd \"$r\" 2>/dev/null; }\n"
+    "[ ${#a[@]} -gt 0 ] || exit 1\n"
+    "exec \"${a[@]}\"\n";
+
+static void fam_bwrap(const char *r)
+{
+    char *f = fmt("%s/usr/bin/bwrap", r), *t = slurp(f, NULL), *n = fmt("%s.new", f), *sh = fmt("%s/usr/bin/bash", r);
+    int fd;
+    if (t && exists(sh) && strcmp(t, bwrap_sh) && (fd = open(n, O_WRONLY | O_CREAT | O_TRUNC, 0755)) >= 0) {
+        int ok = write(fd, bwrap_sh, sizeof bwrap_sh - 1) == (ssize_t)sizeof bwrap_sh - 1;
+        fchmod(fd, 0755);
+        close(fd);
+        if (!ok || rename(n, f) < 0) unlink(n);
+    }
+    free(f); free(t); free(n); free(sh);
+}
+
 /* a link in /usr/local/bin for the programs of what was asked for by name. the ones whose program is gone go, and so
  * do the scripts mag made there before */
 static void fam_links(void)
@@ -7610,6 +7670,7 @@ static void fam_links(void)
     }
     for (i = 0; i < f.n; i++) {
         char *r = fmt("/compat/%s", f.v[i]);
+        fam_bwrap(r);
         root = r;
         all = db_all();
         for (j = 0; j < all.n; j++) {
