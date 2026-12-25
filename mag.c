@@ -2677,15 +2677,18 @@ static struct list db_read(const char *name, const char *what)
     return l;
 }
 
+/* the base's packages: a rename can reach the disk before the file it names, and half an init starts nothing */
+static int durable;
+
 static void db_put(const char *name, const char *what, const char *data, size_t n, mode_t mode)
 {
-    char *d = dbdir(name), *f = fmt("%s/%s", d, what);
+    char *d = dbdir(name), *f = fmt("%s/%s", d, what), *tmp = fmt("%s.new", f);
     int fd;
     mkpath(d, 0755);
-    unlink(f);
-    fd = open(f, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0 || write(fd, data, n) != (ssize_t)n || close(fd) < 0) die("cannot write %s: %s", f, strerror(errno));
-    free(d); free(f);
+    unlink(tmp);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0 || write(fd, data, n) != (ssize_t)n || (durable && fsync(fd) < 0) || close(fd) < 0 || rename(tmp, f) < 0) die("cannot write %s: %s", f, strerror(errno));
+    free(d); free(f); free(tmp);
 }
 
 static void db_put_file(const char *f, const char *text)
@@ -2802,9 +2805,18 @@ static int copy_into(const char *from, const char *to, const struct stat *st)
     close(in);
     if (!geteuid()) fchown(out, st->st_uid, st->st_gid);
     fchmod(out, st->st_mode & 07777);
-    if (close(out) < 0 || n < 0 || rename(tmp, to) < 0) { unlink(tmp); free(tmp); return -1; }
+    if ((durable && fsync(out) < 0) || close(out) < 0 || n < 0 || rename(tmp, to) < 0) { unlink(tmp); free(tmp); return -1; }
     free(tmp);
     return 0;
+}
+
+static int same_link(const char *l, const char *tgt)
+{
+    char b[PATH_MAX];
+    ssize_t n = readlink(l, b, sizeof b - 1);
+    if (n < 0) return 0;
+    b[n] = 0;
+    return !strcmp(b, tgt);
 }
 
 /* from the stage to its place: moved, or copied when that is another filesystem */
@@ -6435,13 +6447,15 @@ static char *pkg_url(const struct pkg *p)
     int k = kinds[p->repo];
     char *b, *u;
     if (k == DEB) { struct list w = words(repo_urls.v[p->repo]); u = fmt("%s/%s", w.v[0], p->file); list_free(&w); return u; }
-    if (!strncmp(p->file ? p->file : "", "https://", 8)) return xstrdup(p->file);
+    if (!strncmp(p->file ? p->file : "", "https://", 8) || !strncmp(p->file ? p->file : "", "http://", 7)) return xstrdup(p->file);
     if (OTHER(k) || k == FREEBSD || k == own) return fmt("%s/%s", repo_urls.v[p->repo], p->file);
     b = pac_base(p->repo);
     u = k == PACMAN ? fmt("%s/%s", b, p->file) : fmt("%s/%s-%s.apk", b, p->name, p->ver);
     free(b);
     return u;
 }
+
+static int unpack_any(struct in *r, outfn *out, void *ctx);
 
 /* the control part is checked against the index, the files against the control part, then they go into stage */
 static int unpack(const struct pkg *p, const char *file, const char *stage, struct tar *ctl)
@@ -6480,7 +6494,7 @@ static int unpack(const struct pkg *p, const char *file, const char *stage, stru
     t.dir = stage;
     in_open(r, fd, data);
     do {
-        if (gunzip(r, tar_out, &t) || t.bad) { say("%s: cannot unpack it", p->name); tar_free(&t); goto out; }
+        if (unpack_any(r, tar_out, &t) || t.bad) { say("%s: cannot unpack it", p->name); tar_free(&t); goto out; }
     } while (!in_eof(r));
     tar_free(&t);
     ok = 0;
@@ -6605,6 +6619,7 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     int (*un)(const struct pkg *, const char *, const char *, struct tar *) = kinds[p->repo] == PACMAN ? pac_unpack : kinds[p->repo] == DEB ? deb_unpack
         : kinds[p->repo] == RPM ? rpm_unpack : kinds[p->repo] == FREEBSD || kinds[p->repo] == DFLY ? bsd_unpack
         : kinds[p->repo] == GENTOO ? gpkg_unpack : kinds[p->repo] == PKGSRC || kinds[p->repo] == OPENBSD ? tgz_unpack : unpack;
+    durable = kinds[p->repo] == APK && !*root;
     list_free(&named);
     named_sorted = 0;
     for (i = 0; i < 2; i++) { free(ids[i].name); ids[i].name = NULL; }
@@ -6676,6 +6691,12 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     else script_or_later(p->name, "pre-install", p->ver, NULL);
 
     sums = db_read(p->name, "etcsums");
+    for (i = 0; durable && i < files.n; i++) {
+        char *f = fmt("%s/%s", stage, files.v[i]);
+        int fd = open(f, O_RDONLY | O_NOFOLLOW);
+        if (fd >= 0) { if (fsync(fd) < 0) die("cannot write %s: %s", f, strerror(errno)); close(fd); }
+        free(f);
+    }
     for (i = 0; i < dirs.n; i++) {
         char *from = fmt("%s/%s", stage, dirs.v[i]), *to = fmt("%s/%s", root, dirs.v[i]);
         struct stat st;
@@ -6701,9 +6722,16 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
             ssize_t n = readlink(from, tgt, sizeof tgt - 1);
             if (n < 0) die("cannot read link %s", from);
             tgt[n] = 0;
-            unlink(to);
-            if (symlink(tgt, to) < 0) { say("cannot link %s: %s", to, strerror(errno)); bad = 1; }
-            else if (!geteuid()) lchown(to, st.st_uid, st.st_gid);
+            if (!same_link(to, tgt)) {
+                char *tmp = fmt("%s.mag-new", to);
+                unlink(tmp);
+                if (symlink(tgt, tmp) < 0) { say("cannot link %s: %s", to, strerror(errno)); bad = 1; }
+                else {
+                    if (!geteuid()) lchown(tmp, st.st_uid, st.st_gid);
+                    if (rename(tmp, to) < 0) { say("cannot link %s: %s", to, strerror(errno)); unlink(tmp); bad = 1; }
+                }
+                free(tmp);
+            }
         } else if (in_etc(files.v[i]) && exists(to) && !same_file(from, to) && !etc_untouched(&sums, files.v[i], to)) {
             char *alt = fmt("%s.new", to);
             printf("==> /%s is changed here, the new one is /%s.new\n", files.v[i], files.v[i]);
@@ -6753,11 +6781,24 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     list_free(&w);
     push(&v, p->ver);
     push(&pr, p->prov ? p->prov : "");
-    db_write(p->name, "version", &v);
+    if (durable) {
+        char *last = NULL;
+        for (i = 0; i < files.n + dirs.n; i++) {
+            char *dir = i < files.n ? fmt("%s/%s", root, files.v[i]) : fmt("%s/%s", root, dirs.v[i - files.n]), *sl = strrchr(dir, '/');
+            if (i < files.n) *(sl == dir ? sl + 1 : sl) = 0;
+            if (!last || strcmp(last, dir)) {
+                int fd = open(dir, O_RDONLY | O_DIRECTORY);
+                if (fd >= 0) { if (fsync(fd) < 0) die("cannot write %s: %s", dir, strerror(errno)); close(fd); }
+            }
+            free(last); last = dir;
+        }
+        free(last);
+    }
     db_write(p->name, "deps", &deps);
     db_write(p->name, "provides", &pr);
     db_write(p->name, "files", &files);
     db_write(p->name, "etcsums", &newsums);
+    db_write(p->name, "version", &v);
     if ((trig = pkginfo(&ctl, "triggers"))) db_put(p->name, "triggers", trig, strlen(trig), 0644);
     if (p->repl && *p->repl) db_put(p->name, "replaces", p->repl, strlen(p->repl), 0644);
     else { char *d = dbdir(p->name), *f = fmt("%s/replaces", d); unlink(f); free(d); free(f); }
