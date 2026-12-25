@@ -12179,22 +12179,21 @@ static void logo(void)
     x0 = w - w / 6 - size; y0 = h / 8;
     for (y = 0; y < size; y++)
         for (x = 0; x < size; x++) {
-            int sum = 0, s;
+            int sum[3] = { 0 }, s;
             for (s = 0; s < 4; s++) {       /* four samples a pixel */
                 int X = 300 + (int)((y * 2 + (s >> 1)) * 1330 / (size * 2)), Y = 300 + (int)(((size - 1 - x) * 2 + (s & 1)) * 1330 / (size * 2));
                 int dx = X - 902, dy = Y - 911, d = dx * dx + dy * dy, ay = dy < 0 ? -dy : dy;
                 for (k = 0; k < 3; k++) {
                     int in = r[k][0], out = r[k][1];
-                    if (dx <= 0 ? d >= in * in && d <= out * out : 0) sum++;
+                    if (dx <= 0 ? d >= in * in && d <= out * out : 0) sum[k]++;
                     else if (dx > 0 && ay >= in && ay <= out) {
                         int t = dy < 0 ? out + dy : ay - in;    /* down from the bar's top */
                         const short *e = dy < 0 ? ends[k] : low[k];
-                        if (X <= e[0] - (e[0] - e[1]) * t / (out - in)) sum++;
+                        if (X <= e[0] - (e[0] - e[1]) * t / (out - in)) sum[k]++;
                     }
                 }
             }
-            sum = sum * 235 / 4;
-            px[y * size + x] = sum << 16 | sum << 8 | sum;
+            px[y * size + x] = (sum[0] * 255 + sum[2] * 59) / 4 << 16 | (sum[0] * 51 + sum[1] * 191 + sum[2] * 91) / 4 << 8 | (sum[0] * 51 + sum[1] * 99 + sum[2] * 255) / 4;
         }
     g->Blt(g, px, 2, 0, 0, x0, y0, size, size, 0);
     bfree(px, (u64)size * size * 4);
