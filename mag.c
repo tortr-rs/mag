@@ -6865,7 +6865,7 @@ static int plan_openrc(struct list *order, struct list *stack)
             char *n;
             if (!names[k] || (k && !strcmp(names[0], names[1]))) continue;
             n = fmt("%s-openrc", names[k]);
-            if (!has(order, n) && !installed(n) && (s = newest(n))) { plan(s, order, stack); more = 1; }
+            if (!has(order, n) && !installed(n) && (s = newest(n)) && kinds[s->repo] != AUR) { plan(s, order, stack); more = 1; }
             free(n);
         }
     }
