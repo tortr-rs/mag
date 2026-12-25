@@ -6,10 +6,14 @@ set -e
 cd "$(dirname "$0")"
 CC=${CC:-clang}
 if [ "$1" = efi ]; then
-    for t in x86_64:BOOTX64 i686:BOOTIA32; do
-        $CC --target=${t%%:*}-unknown-windows -DMAG_EFI -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter \
+    # clang looks for lld-link on its path; packages call it lld-link19
+    t=$(mktemp -d); trap 'rm -rf $t' EXIT
+    l=$(command -v lld-link || ls /usr/local/bin/lld-link* 2>/dev/null | tail -1)
+    [ -n "$l" ] && ln -s "$l" $t/lld-link; PATH=$t:$PATH
+    for a in x86_64:BOOTX64 i686:BOOTIA32; do
+        $CC --target=${a%%:*}-unknown-windows -DMAG_EFI -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter \
             -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar -mno-red-zone -mno-stack-arg-probe \
-            -nostdlib -fuse-ld=lld -Wl,-entry:efi_main -Wl,-subsystem:efi_application -o ${t##*:}.EFI mag.c
+            -nostdlib -fuse-ld=lld -Wl,-entry:efi_main -Wl,-subsystem:efi_application -o ${a##*:}.EFI mag.c
     done
     exit
 fi
