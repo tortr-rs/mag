@@ -4770,8 +4770,17 @@ static int bsd_unpack(const struct pkg *p, const char *file, const char *stage, 
     struct in *r;
     struct tar t;
     int fd, ok = -1, i;
-    if (!bsd_sum_ok(file, p->csum)) { say("%s: the package does not match the index", p->name); return -1; }
     memset(ctl, 0, sizeof *ctl);
+    if (own == DFLY && !strcmp(p->name, "dragonfly-base")) {    /* the system's tar reads a disc as it is */
+        char *av[] = { "/bin/sh", "-c", "tar -xpf \"$0\" -C \"$1\" --exclude './boot' --exclude boot --exclude 'usr/share/man' --exclude 'usr/share/doc' "
+            "--exclude 'usr/share/examples' --exclude 'usr/local' --exclude 'usr/src' --exclude 'usr/games' --exclude 'usr/lib/profile' --exclude dev --exclude var --exclude tmp "
+            "--exclude root --exclude home --exclude proc --exclude mnt --exclude 'README*' --exclude 'index*' --exclude 'autorun*' --exclude 'usr/include' --exclude sys --exclude build --exclude 'boot.catalog' --exclude 'dflybsd.ico' --exclude etc.hdd", (char *)file, (char *)stage, NULL };
+        rmtree(stage);
+        mkpath(stage, 0755);
+        if (run(av)) { say("%s: tar cannot read the disc", p->name); return -1; }
+        return 0;
+    }
+    if (!bsd_sum_ok(file, p->csum)) { say("%s: the package does not match the index", p->name); return -1; }
     if ((fd = open(file, O_RDONLY)) < 0) return -1;
     r = xmalloc(sizeof *r);
     memset(&t, 0, sizeof t);
@@ -4781,7 +4790,7 @@ static int bsd_unpack(const struct pkg *p, const char *file, const char *stage, 
     in_open(r, fd, 0);
     do if (unpack_any(r, tar_out, &t) || t.bad) { say("%s: cannot unpack it", p->name); goto out; } while (!in_eof(r));
     f = fmt("%s/+MANIFEST", stage);
-    { char *m = slurp(f, NULL); if (m) bsd_scripts(p->name, m, ctl); free(m); }
+    { char *m = own == DFLY ? NULL : slurp(f, NULL); if (m) bsd_scripts(p->name, m, ctl); free(m); }
     free(f);
     for (i = 0; i < 4; i++) { f = fmt("%s/%s", stage, meta[i]); unlink(f); free(f); }
     ok = 0;
@@ -5972,11 +5981,37 @@ static void bsd_entry(struct buf *b, const char *line)
     }
     if (v[0] && v[1]) {
         for (k = 0; k < 8; k++) field(b, lt[k], v[k]);
+        if (own == DFLY) buf_puts(&deps, deps.n ? " dragonfly-base" : "dragonfly-base");
         if (deps.n) field(b, 'D', (char *)deps.p);
         buf_add(b, "\n", 1);
     }
     for (k = 0; k < 8; k++) free(v[k]);
     free(key.p); free(val.p); free(deps.p);
+}
+
+/* DragonFly has no sets, only the disc: the newest 6.4.x for .../dragonfly:6.4:x86:64/LATEST */
+static void dfly_base(struct buf *b, const char *base)
+{
+    const char *v = strstr(base, "/dragonfly:"), *site = "https://avalon.dragonflybsd.org/iso-images/";
+    char *tmp = fmt("%s/var/cache/mag/ports/dfly.list", root), *t, *p, *want, *best = NULL;
+    if (!v) return;
+    v += 11;
+    want = fmt("dfly-x86_64-%.*s.", (int)strcspn(v, ":"), v);
+    if (!download(site, tmp) && (t = slurp(tmp, NULL))) {
+        for (p = t; (p = strstr(p, want)); p++) {
+            size_t n = strcspn(p + 12, "_<\"> ");
+            char *c = xstrndup(p + 12, n);
+            if (!strncmp(p + 12 + n, "_REL.iso.bz2", 12) && (!best || vercmp(c, best) > 0)) { free(best); best = c; } else free(c);
+        }
+        free(t);
+    }
+    unlink(tmp);
+    if (best) {
+        char *u = fmt("%sdfly-x86_64-%s_REL.iso.bz2", site, best);
+        field(b, 'P', "dragonfly-base"); field(b, 'V', best); field(b, 'T', "DragonFly itself, from its disc"); field(b, 'F', u); buf_add(b, "\n", 1);
+        free(u);
+    } else say("no DragonFly %.*s disc found, its programs need one", (int)strcspn(v, ":"), v);
+    free(tmp); free(want); free(best);
 }
 
 static int sync_freebsd(int i)
@@ -6005,6 +6040,7 @@ static int sync_freebsd(int i)
             bsd_entry(&b, p);
         }
     }
+    if (own == DFLY) dfly_base(&b, base);
     bad = write_index(i, &b);
 out:
     tar_free(&t);
@@ -7465,7 +7501,9 @@ static int fam_mounts(void)
         /* Gentoo's /bin and the rest are links into /usr, which its installer makes and not a package */
         "[ $1 != gentoo ] || [ -e $r/bin ] || { mkdir -p $r/usr/bin $r/usr/lib $r/usr/lib64; ln -s bin $r/usr/sbin; ln -s usr/bin $r/bin; ln -s usr/bin $r/sbin; ln -s usr/lib $r/lib; ln -s usr/lib64 $r/lib64; }\n"
         "for d in dev proc sys tmp home root etc run; do mkdir -p $r/$d; done\n"
-        "m $r/dev || mount -t nullfs /dev $r/dev\n"
+        /* a devfs of its own: reading a device through nullfs is ENXIO */
+        "mount -p | awk -v d=$r/dev '$2 == d && $3 == \"nullfs\" { f = 1 } END { exit !f }' && umount -f $r/dev\n"
+        "m $r/dev || { mount -t devfs devfs $r/dev; devfs -m $r/dev ruleset 10 2>/dev/null && devfs -m $r/dev rule applyset; }\n"
         "case $1 in openbsd|netbsd|dragonfly) kldload -nq bsdpers;; *)\n"
         "m $r/proc || mount -t linprocfs linprocfs $r/proc\n"
         "m $r/sys || mount -t linsysfs linsysfs $r/sys;; esac\n"
