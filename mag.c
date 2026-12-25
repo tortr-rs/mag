@@ -12164,7 +12164,7 @@ static void find_disks(void)
     }
 }
 
-/* the C on the right, as the vector logo has it: three rings cut open, three bars each side of the middle */
+/* the C on the right, as the vector logo has it: three rings cut open, three bars each side of the middle, a quarter turn clockwise */
 static void logo(void)
 {
     static const short r[3][2] = { { 471, 579 }, { 301, 409 }, { 131, 239 } };
@@ -12181,7 +12181,7 @@ static void logo(void)
         for (x = 0; x < size; x++) {
             int sum = 0, s;
             for (s = 0; s < 4; s++) {       /* four samples a pixel */
-                int X = 300 + (int)((x * 2 + (s & 1)) * 1330 / (size * 2)), Y = 300 + (int)((y * 2 + (s >> 1)) * 1330 / (size * 2));
+                int X = 300 + (int)((y * 2 + (s >> 1)) * 1330 / (size * 2)), Y = 300 + (int)(((size - 1 - x) * 2 + (s & 1)) * 1330 / (size * 2));
                 int dx = X - 902, dy = Y - 911, d = dx * dx + dy * dy, ay = dy < 0 ? -dy : dy;
                 for (k = 0; k < 3; k++) {
                     int in = r[k][0], out = r[k][1];
@@ -12588,8 +12588,7 @@ static u64 stage_alloc(u64 n)
 
 static void logo(void)
 {
-    static const char *const c[] = { "      ______________________", "    /  ____________________/", "  /  /  __________________/", " /  /  / ________________/",
-        "|  |  | |", "|  |  | |", " \\  \\  \\ ______________", "  \\  \\  _______________/", "    \\  ________________/", "      \\_______________/" };
+    static const char *const c[] = { "       ______________", "     /  ____________  \\", "   /  /  __________  \\  \\", "  /  /  /  ______  \\  \\  \\", " |  |  |  /      \\  |  |  |", " |  |  | |        | |  |  |", " |  |  | |        | |  |  |", " |  |  | |        | |  |  |", " |  |  | |        | |  |  |", " |__|__|_|        |_|__|__|" };
     int i;
     for (i = 0; i < 10; i++) { b_reg.ax = 0x200; b_reg.bx = 0; b_reg.dx = (i + 3) << 8 | 48; bios(0x10); put(c[i]); }
     b_reg.ax = 0x200; b_reg.bx = 0; b_reg.dx = 17 << 8; bios(0x10);
