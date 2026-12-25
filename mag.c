@@ -4720,9 +4720,9 @@ static void bsd_triggers(const struct list *changed)
         struct buf b = { 0 };
         buf_puts(&b, "#!/bin/sh\n");
         buf_add(&b, out.p, out.n);
-        db_put(".triggers", "run", (char *)b.p, b.n, 0755);
-        script(".triggers", "run", &no);
-        { char *x = dbdir(".triggers"); rmtree(x); free(x); }
+        db_put(".pkg-triggers", "run", (char *)b.p, b.n, 0755);
+        script(".pkg-triggers", "run", &no);
+        { char *x = dbdir(".pkg-triggers"); rmtree(x); free(x); }
         free(b.p);
     }
     free(out.p); free(dir);
