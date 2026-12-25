@@ -2214,28 +2214,40 @@ static int download(const char *url, const char *file)
 
 static void db_put_file(const char *f, const char *text);
 
-/* many at once when it is curl; what did not come is fetched again one by one where it is used */
+/* many at once when it is curl; what did not come is fetched again one by one where it is used. not with --parallel:
+ * some curl versions cross the outputs of parallel transfers in a -K config, so a package lands under another's name and
+ * fails its checksum. FETCHERS of them instead, each with every so manieth url and a connection it keeps */
+#define FETCHERS 6
 static void fetch_all(const struct list *urls, const struct list *files, const char *dir)
 {
     const char *dl = downloader();
-    int k;
+    int k, w, nw = urls->n < FETCHERS ? urls->n : FETCHERS;
     if (urls->n && !strncmp(dl, "curl ", 5) && !getenv("MAG_FETCH")) {
-        char *cfg = fmt("%s/fetch", dir), *cmd = xstrndup(dl, strlen(dl) - 3);
-        struct buf c = { 0 };
-        /* no --parallel: some curl versions cross the outputs of parallel transfers in a -K config, so a package
-         * lands under another's name and fails its checksum. one kept-alive connection is reliable and fast enough */
-        char *av[] = { "/bin/sh", "-c", "set -f; $0 --create-dirs -K \"$1\"", cmd, cfg, NULL };
-        buf_add(&c, "", 0);
-        for (k = 0; k < urls->n; k++) {
-            char *s = fmt("url = \"%s\"\noutput = \"%s\"\n", urls->v[k], files->v[k]);
-            buf_add(&c, s, strlen(s));
-            free(s);
-        }
+        char *cmd = xstrndup(dl, strlen(dl) - 3), *cfg[FETCHERS];
+        pid_t pid[FETCHERS];
         mkpath(dir, 0755);
-        db_put_file(cfg, (char *)c.p);
-        run(av);
-        unlink(cfg);
-        free(cfg); free(cmd); free(c.p);
+        fflush(NULL);
+        for (w = 0; w < nw; w++) {
+            struct buf c = { 0 };
+            char *av[] = { "/bin/sh", "-c", "set -f; exec $0 --create-dirs -K \"$1\"", cmd, NULL, NULL };
+            av[4] = cfg[w] = fmt("%s/fetch.%d", dir, w);
+            buf_add(&c, "", 0);
+            for (k = w; k < urls->n; k += nw) {
+                char *s = fmt("url = \"%s\"\noutput = \"%s\"\n", urls->v[k], files->v[k]);
+                buf_add(&c, s, strlen(s));
+                free(s);
+            }
+            db_put_file(cfg[w], (char *)c.p);
+            free(c.p);
+            if (!(pid[w] = fork())) { execv(av[0], av); _exit(127); }
+        }
+        for (w = 0; w < nw; w++) {
+            int st;
+            while (pid[w] > 0 && waitpid(pid[w], &st, 0) < 0 && errno == EINTR) {}
+            unlink(cfg[w]);
+            free(cfg[w]);
+        }
+        free(cmd);
     } else for (k = 0; k < urls->n; k++) download(urls->v[k], files->v[k]);
 }
 
@@ -5576,8 +5588,22 @@ static int sync_gentoo(int i)
     printf("==> %s\n", url);
     if (download(url, f)) { say("could not fetch %s", url); goto out; }
     if (!download(su, sf) && (sig = slurp(sf, &sn))) {
-        int v = pgp_verify_any(f, (unsigned char *)sig, sn);
+        int v = pgp_verify_any(f, (unsigned char *)sig, sn), back;
+        char *l = strstr(url, "-latest.");
         free(sig);
+        /* a mirror's cache can have yesterday's -latest and today's signature. the ones with a date never change */
+        for (back = 1; v < 0 && l && back < 4; back++) {
+            time_t when = time(NULL) - back * 86400;
+            struct tm tm;
+            char day[16], *u, *us;
+            gmtime_r(&when, &tm);
+            strftime(day, sizeof day, "%Y%m%d", &tm);
+            u = fmt("%.*s-%s.%s", (int)(l - url), url, day, l + 8);
+            us = fmt("%s.gpgsig", u);
+            printf("==> %s\n", u);
+            if (!download(us, sf) && !download(u, f) && (sig = slurp(sf, &sn))) { v = pgp_verify_any(f, (unsigned char *)sig, sn); free(sig); }
+            free(u); free(us);
+        }
         if (v < 0) { say("%s: the signature does not match, not using it", url); goto out; }
         if (v > 0) say("%s: not checked, Gentoo's key (gentoo-release.gpg) is not in /etc/mag/keys", url);
     }
