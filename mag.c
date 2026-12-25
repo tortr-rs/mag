@@ -7623,6 +7623,20 @@ static const char bwrap_sh[] =
     "\ta=(\"${a[@]:1}\");;\n"
     "esac\n"
     "case ${a[0]} in /*) real \"${a[0]}\"; a[0]=$r;; esac\n"
+    "# libraries of the container's /usr that neither the system nor the program has\n"
+    "own=${a[0]%/*}\n"
+    "real /usr/lib\n"
+    "if [ \"$r\" != /usr/lib ]; then\n"
+    "\tt=${XDG_CACHE_HOME:-$HOME/.cache}/bwrap-libs/${own//\\//%}\n"
+    "\tfor p in x86_64-linux-gnu:/usr/lib i386-linux-gnu:/usr/lib32; do\n"
+    "\t\tm=${p%%:*} h=${p#*:} f=()\n"
+    "\t\t[ -d \"$r/$m\" ] && [ -d \"$h\" ] || continue\n"
+    "\t\tfor x in \"$r/$m\"/*.so* \"$r/$m\"/pulseaudio/*.so; do [ -e \"$h/${x##*/}\" ] || [ -e \"$own/${x##*/}\" ] || f+=(\"$x\"); done\n"
+    "\t\tmkdir -p \"$t/$m\" && find \"$t/$m\" -type l ! -exec test -e {} \\; -delete\n"
+    "\t\t[ ${#f[@]} -eq 0 ] || ln -sf -t \"$t/$m\" \"${f[@]}\"\n"
+    "\t\texport LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$t/$m\n"
+    "\tdone\n"
+    "fi\n"
     "[ -z \"$cd\" ] || { real \"$cd\"; cd \"$r\" 2>/dev/null; }\n"
     "[ ${#a[@]} -gt 0 ] || exit 1\n"
     "exec \"${a[@]}\"\n";
@@ -10022,6 +10036,7 @@ static void noel_boot(void)
     mnt("linprocfs", "/proc", "linprocfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
     mnt("linsysfs", "/sys", "linsysfs", W_MS_NOSUID | W_MS_NOEXEC, 0);
     mnt("fdescfs", "/dev/fd", "fdescfs", 0, 0);
+    mnt("shm", "/dev/shm", "tmpfs", W_MS_NOSUID, "mode=1777");
     mnt("run", "/run", "tmpfs", W_MS_NOSUID, "mode=0755");
     mnt("tmp", "/tmp", "tmpfs", W_MS_NOSUID, "mode=1777");
     if (!*R)
