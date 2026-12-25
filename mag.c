@@ -88,6 +88,15 @@ static void list_free(struct list *l)
     memset(l, 0, sizeof *l);
 }
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* the same strings in order, for has_sorted; only .v is its own */
+static struct list sorted_of(const struct list *l)
+{
+    struct list s = *l;
+    s.v = NULL;
+    if (l->n) { s.v = xmalloc(l->n * sizeof *s.v); memcpy(s.v, l->v, l->n * sizeof *s.v); qsort(s.v, s.n, sizeof *s.v, cmp_str); }
+    return s;
+}
+static int has_sorted(const struct list *l, const char *s) { return l->n && bsearch(&s, l->v, l->n, sizeof *l->v, cmp_str); }
 
 /* the words of s, split on spaces */
 static struct list words(const char *s)
@@ -138,7 +147,8 @@ static int mkpath(const char *path, mode_t mode)
 static void mkparent(const char *path)
 {
     char *d = xstrdup(path), *s = strrchr(d, '/');
-    if (s && s != d) { *s = 0; mkpath(d, 0755); }
+    struct stat st;
+    if (s && s != d) { *s = 0; if (stat(d, &st) < 0 || !S_ISDIR(st.st_mode)) mkpath(d, 0755); }
     free(d);
 }
 
@@ -1271,6 +1281,7 @@ static void tar_done(struct tar *t)
 
 /* owners by name, "path\tuser\tgroup": the ids are the build machine's, the names are what the package means */
 static struct list named;
+static int named_sorted;
 
 static void tar_entry(struct tar *t, const char *name, const char *ln)
 {
@@ -2763,6 +2774,14 @@ static int copy_into(const char *from, const char *to, const struct stat *st)
     if (close(out) < 0 || n < 0 || rename(tmp, to) < 0) { unlink(tmp); free(tmp); return -1; }
     free(tmp);
     return 0;
+}
+
+/* from the stage to its place: moved, or copied when that is another filesystem */
+static int move_into(const char *from, const char *to, const struct stat *st)
+{
+    if (!geteuid() && lchown(from, st->st_uid, st->st_gid) < 0) return -1;
+    if (chmod(from, st->st_mode & 07777) < 0) return -1;
+    return rename(from, to) < 0 ? copy_into(from, to, st) : 0;
 }
 
 struct owner { char *path; char *pkg; };
@@ -6064,24 +6083,40 @@ static long id_of(const char *file, const char *name)
 }
 
 /* the owner a file of the package gets here: by the names in the package, once its pre-install made the users */
+/* the last id found of each kind: a package's files mostly have the same owner */
+static struct { char *name; long id; } ids[2];
+static long id_again(int group, const char *name)
+{
+    long id;
+    if (ids[group].name && !strcmp(ids[group].name, name)) return ids[group].id;
+    if ((id = id_of(group ? "group" : "passwd", name)) < 0) return id;
+    free(ids[group].name);
+    ids[group].name = xstrdup(name);
+    return ids[group].id = id;
+}
+
+/* named is "path\tuser\tgroup", sorted by path the first time it is asked after more came in */
+static int cmp_named(const void *a, const void *b)
+{
+    const char *x = *(char *const *)a, *y = *(char *const *)b;
+    while (*x && *x != '\t' && *x == *y) { x++; y++; }
+    return (*x == '\t' ? 0 : (unsigned char)*x) - (*y == '\t' ? 0 : (unsigned char)*y);
+}
 static int owner_here(const char *rel, struct stat *st)
 {
-    int i;
-    size_t n = strlen(rel);
-    for (i = 0; i < named.n; i++) {
-        char *u, *g;
-        long id;
-        if (strncmp(named.v[i], rel, n) || named.v[i][n] != '\t') continue;
-        u = named.v[i] + n + 1;
-        g = strchr(u, '\t');
-        if (!g) return 0;
-        *g = 0;
-        if ((id = !strcmp(u, "root") ? 0 : id_of("passwd", u)) >= 0) st->st_uid = id;
-        *g = '\t';
-        if ((id = !strcmp(g + 1, "root") ? 0 : id_of("group", g + 1)) >= 0) st->st_gid = id;
-        return 1;
-    }
-    return 0;
+    char **e, *u, *g;
+    long id;
+    if (!named.n) return 0;
+    if (!named_sorted) { qsort(named.v, named.n, sizeof *named.v, cmp_named); named_sorted = 1; }
+    if (!(e = bsearch(&rel, named.v, named.n, sizeof *named.v, cmp_named))) return 0;
+    u = strchr(*e, '\t') + 1;
+    g = strchr(u, '\t');
+    if (!g) return 0;
+    *g = 0;
+    if ((id = !strcmp(u, "root") ? 0 : id_again(0, u)) >= 0) st->st_uid = id;
+    *g = '\t';
+    if ((id = !strcmp(g + 1, "root") ? 0 : id_again(1, g + 1)) >= 0) st->st_gid = id;
+    return 1;
 }
 
 /* apk: two packages giving the same versioned name (cmd:ld.lld=..) can't both be there, the new one replaces the old, as lld23 does lld22 */
@@ -6110,6 +6145,8 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     int (*un)(const struct pkg *, const char *, const char *, struct tar *) = kinds[p->repo] == PACMAN ? pac_unpack : kinds[p->repo] == DEB ? deb_unpack
         : kinds[p->repo] == RPM ? rpm_unpack : kinds[p->repo] == FREEBSD ? bsd_unpack : unpack;
     list_free(&named);
+    named_sorted = 0;
+    for (i = 0; i < 2; i++) { free(ids[i].name); ids[i].name = NULL; }
     if (port) {
         memset(&ctl, 0, sizeof ctl);
         if (kinds[p->repo] == AUR) build_aur(p, stage, &ctl);
@@ -6208,7 +6245,7 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
             printf("==> /%s is changed here, the new one is /%s.new\n", files.v[i], files.v[i]);
             if (copy_into(from, alt, &st) < 0) { say("cannot write %s: %s", alt, strerror(errno)); bad = 1; }
             free(alt);
-        } else if (copy_into(from, to, &st) < 0) { say("cannot write %s: %s", to, strerror(errno)); bad = 1; }
+        } else if ((in_etc(files.v[i]) ? copy_into : move_into)(from, to, &st) < 0) { say("cannot write %s: %s", to, strerror(errno)); bad = 1; }
         if (in_etc(files.v[i]) && S_ISREG(st.st_mode)) {
             char *sum = sha256_file(from);
             if (sum) { push(&newsums, fmt("%s %s", sum, files.v[i])); free(sum); }
@@ -6221,7 +6258,11 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
         free(from); free(to);
     }
     if (bad) die("%s did not install cleanly", p->name);
-    for (i = 0; i < old.n; i++) if (!has(&files, old.v[i]) && !owned_by_other(old.v[i], p->name)) push(&gone, old.v[i]);
+    {
+        struct list in = sorted_of(&files);
+        for (i = 0; i < old.n; i++) if (!has_sorted(&in, old.v[i]) && !owned_by_other(old.v[i], p->name)) push(&gone, old.v[i]);
+        free(in.v);
+    }
     if (alpm_order) {
         for (i = 0; i < files.n; i++) push(&did_files, fmt("%c %s", oldver && has(&old, files.v[i]) ? 'U' : 'I', files.v[i]));
         for (i = 0; i < dirs.n; i++) push(&did_files, fmt("%c %s/", oldver ? 'U' : 'I', dirs.v[i]));
