@@ -1,7 +1,32 @@
 /* mag: the package manager, one C file on c.h. it installs prebuilt packages from apk repos, and builds
  * CRUX ports: the repos are listed in /etc/mag/repos, their keys are in /etc/mag/keys. it does its own gzip,
  * tar, rsa and ed25519, so all it needs from the system is a download command, and bash for ports */
-#ifndef MAG_EFI     /* -DMAG_EFI builds only mag-boot, at the end */
+#if defined(MAG_EFI) || defined(MAG_BIOS) || defined(MAG_BOOTTEST)
+#define MAG_BOOT    /* only mag-boot, at the end, and the zstd it shares */
+#endif
+#ifdef MAG_BOOT
+#ifdef MAG_EFI
+#include "efi.h"
+#endif
+#ifdef MAG_BOOTTEST
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+typedef __SIZE_TYPE__ size_t;
+#define NULL ((void *)0)
+/* clang calls these for struct copies and clears */
+void *memset(void *d, int c, size_t n) { void *r = d; __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); return r; }
+void *memcpy(void *d, const void *s, size_t n) { void *r = d; __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) :: "memory"); return r; }
+int memcmp(const void *a, const void *b, size_t n) { const unsigned char *p = a, *q = b; for (; n--; p++, q++) if (*p != *q) return *p - *q; return 0; }
+#endif
+#endif
+#ifndef MAG_BOOT
 #if (defined(__x86_64__) || defined(__i386__)) && !defined(LIBC)
 #include "c.h"
 #else
@@ -543,6 +568,7 @@ static int gunzip(struct in *r, outfn *out, void *ctx)
     return bad ? -1 : 0;
 }
 
+#endif /* !MAG_BOOT */
 /* ---- zstd ---- */
 
 struct rb { const unsigned char *s; size_t n; long bit; };
@@ -837,6 +863,7 @@ static int z_block(struct zst *z, const unsigned char *p, size_t n)
     return 0;
 }
 
+#ifndef MAG_BOOT
 static int unzstd(struct in *r, outfn *out, void *ctx)
 {
     struct zst *z = xmalloc(sizeof *z);
@@ -9997,6 +10024,38 @@ static int kernel_single(int argc, char **argv)
  * Noel's boot: the modules, linprocfs on /proc (winchester reads
  * /proc/PID/stat), and the hardening knobs.
  */
+static int root_run(const char *a, const char *b, const char *c, const char *d, const char *e)
+{
+    pid_t pid = fork();
+    int st = 0;
+    if (!pid) { sigset_t m; sigemptyset(&m); sigprocmask(SIG_SETMASK, &m, 0); execl(a, a, b, c, d, e, (char *)0); _exit(127); }
+    while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return pid < 0 || !WIFEXITED(st) ? 126 : WEXITSTATUS(st);
+}
+
+/* after a power cut / is not clean, and the kernel leaves it read-only until it is. -p does what is safe, from the
+ * journal; when that is not enough -y, as nobody could log in to answer. ZFS needs none of it */
+static void root_check(void)
+{
+    struct statfs f;
+    const char *how[] = { "-p", "-y" }, *dev = f.f_mntfromname;
+    char other[1100];
+    int i, r = 0, ext;
+    if (statfs("/", &f) < 0) return;
+    ext = !strcmp(f.f_fstypename, "ext2fs");
+    /* e2fsck will not touch what is mounted, even read-only, and knows it by its name alone */
+    if (ext && !strncmp(dev, "/dev/", 5)) { snprintf(other, sizeof other, "/dev//%s", dev + 5); dev = other; }
+    if (!ext && strcmp(f.f_fstypename, "ufs")) return;
+    for (i = 0; i < 2; i++) {
+        r = ext ? root_run("/usr/local/sbin/e2fsck", how[i], dev, 0, 0) : root_run("/sbin/fsck_ffs", how[i], dev, 0, 0);
+        if (ext ? r < 4 : r == 0) break;
+        w_say("%s: the check said %d", f.f_mntfromname, r);
+    }
+    /* what the check wrote is on the disk, and what the kernel read before that is old */
+    if (!ext) root_run("/sbin/mount", "-u", "-o", "reload", "/");
+    else if (r & 3) { w_say("%s was repaired, starting again", f.f_mntfromname); w_reboot(W_RB_AUTOBOOT); }
+}
+
 static void noel_boot(void)
 {
     static const char *mods[] = { "fdescfs", "linprocfs", "linsysfs", "acpi_ibm", "if_iwlwifi", 0 };
@@ -10009,6 +10068,7 @@ static void noel_boot(void)
     long r;
     int i;
 
+    if (!*R) root_check();
     /* the root as rw: the kernel may have mounted it read-only */
     if (!*R && mount("", "/", "", W_MS_REMOUNT, "") < 0) w_say("remount / rw: %s", strerror(errno));
     /* /etc/winchester/rc-host: /etc/rc runs as a service and does the rest, winchester only needs /proc and /run */
@@ -10563,308 +10623,2184 @@ static int winchester_main(int argc, char **argv)
     w_usage();
     return 2;
 }
-#endif /* !MAG_EFI */
+#endif /* !MAG_BOOT */
 
 /* ================================================================ mag-boot
- * cc -DMAG_EFI: mag is the UEFI boot loader, BOOTX64.EFI or BOOTIA32.EFI. It
- * reads /boot/mag.cfg from the partition it was loaded from:
+ * mag is also Chamesle's boot loader: cc -DMAG_EFI makes BOOTX64.EFI, cc -DMAG_BIOS the BIOS one. It finds the
+ * partition with /boot/noel/kernel on it (UFS, ext4 or ZFS), reads /boot/device.hints and /boot/loader.conf from
+ * there, shows the menu, puts the kernel, the modules they name and the microcode in memory and starts Noel.
  *
- *     set default=0
+ * Other systems go in /boot/mag.cfg on the EFI partition, after Chamesle's own lines:
+ *
  *     set timeout=5
- *     menuentry "Chamesle t1 (Noel 1.0.0)" {
- *         chainload /EFI/noel/loader.efi
- *         options vfs.root.mountfrom=ufs:/dev/gpt/noelroot
+ *     menuentry "Windows" {
+ *         chainload /EFI/Microsoft/Boot/bootmgfw.efi
+ *         options a=b
  *     }
- *
- * Up and down pick, enter boots, e edits the options, c is the mag-boot>
- * shell. options go to the image as its load options: loader.efi puts each
- * a=b into the kernel's environment. kernel PATH (loading Noel's ELF itself)
- * is read but not done yet.
  */
+#ifdef MAG_BOOT
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+struct disk { void *h; u32 shift; u64 n; int unit, first; };    /* sectors of 1 << shift bytes, n of them */
+struct part { struct disk *d; u64 at, len; int num; };          /* bytes */
+
+/* what the firmware's half gives */
+static void put(const char *s);
+static int getkey(long ms);             /* a character or K_UP..., 0 after ms milliseconds, ms < 0 waits */
+static int disk_io(struct disk *d, u64 lba, u32 n, void *buf);
+static void *balloc(u64 n);             /* zeroed; 0 if there is no more */
+static void bfree(void *p, u64 n);
+static void cls(void);
+static void color(int sel);
+enum { K_UP = 256, K_DOWN };
+
+#define B_MAXDISK 16
+static struct disk disks[B_MAXDISK];
+static int ndisks;
+
+/* ---- strings ---- */
+
+static size_t b_len(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+static int b_eq(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
+static int b_pre(const char *s, const char *p) { while (*p && *s == *p) s++, p++; return !*p; }
+static int b_end(const char *s, const char *e) { size_t n = b_len(s), k = b_len(e); return n > k && b_eq(s + n - k, e); }
+static void b_cpy(char *d, const char *s, size_t n) { while (n > 1 && *s) *d++ = *s++, n--; *d = 0; }
+static void b_cat(char *d, const char *s, size_t n) { size_t k = b_len(d); if (k < n) b_cpy(d + k, s, n - k); }
+static int b_low(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int b_yes(const char *s) { return s && b_low(s[0]) == 'y' && b_low(s[1]) == 'e' && b_low(s[2]) == 's' && !s[3]; }
+static int b_num(const char *s) { int n = 0; while (*s >= '0' && *s <= '9') n = n * 10 + *s++ - '0'; return n; }
+static char *b_dup(const char *s) { size_t n = b_len(s) + 1; char *p = balloc(n); if (p) memcpy(p, s, n); return p; }
+
+static char *b_dec(u32 v)
+{
+    static char b[4][12];
+    static int k;
+    char *p = b[k = (k + 1) & 3] + 11;
+    *p = 0;
+    do *--p = '0' + v % 10; while (v /= 10);
+    return p;
+}
+static void b_hex(char *d, u64 v, int digits)
+{
+    int i;
+    for (i = digits - 1; i >= 0; i--, v >>= 4) d[i] = "0123456789abcdef"[v & 15];
+    d[digits] = 0;
+}
+
+static u16 g16(const void *p) { const u8 *b = p; return b[0] | b[1] << 8; }
+static u32 g32(const void *p) { const u8 *b = p; return b[0] | b[1] << 8 | b[2] << 16 | (u32)b[3] << 24; }
+static u64 g64(const void *p) { return g32(p) | (u64)g32((const u8 *)p + 4) << 32; }
+
+/* ---- bytes of a partition ---- */
+
+static u8 *bounce;
+#define BOUNCE 65536u
+
+static int dread(struct part *p, u64 off, u64 len, void *buf)
+{
+    struct disk *d = p->d;
+    u32 ss = 1u << d->shift;
+    u8 *b = buf;
+    if (off > p->len || len > p->len - off) return -1;
+    off += p->at;
+    if (!bounce && !(bounce = balloc(BOUNCE))) return -1;
+    while (len) {
+        u32 skip = (u32)off & (ss - 1), n;
+        if (skip || len < ss || (size_t)b & 4095) {
+            u32 secs;
+            n = BOUNCE - skip;
+            if (n > len) n = (u32)len;
+            secs = (skip + n + ss - 1) >> d->shift;
+            if (disk_io(d, off >> d->shift, secs, bounce)) return -1;
+            memcpy(b, bounce + skip, n);
+        } else {
+            n = len > 1048576 ? 1048576 : (u32)len & ~(ss - 1);
+            if (disk_io(d, off >> d->shift, n >> d->shift, b)) return -1;
+        }
+        off += n; b += n; len -= n;
+    }
+    return 0;
+}
+
+/* ---- file systems ---- */
+
+enum { F_UFS = 1, F_EXT, F_ZFS };
+#define N_REG 0100000
+#define N_DIR 0040000
+#define N_LNK 0120000
+#define N_FMT 0170000
+
+struct node { u64 ino, size; u32 mode; u8 raw[1024], spill[128]; };
+
+struct zpool;
+struct bfs {
+    int kind;
+    struct part p;
+    u32 bs, bsh;                    /* a block, and its shift */
+    u32 fsize, ipg, fpg, iblk;      /* ufs; ext has ipg */
+    u32 isize, dsize, first;        /* ext */
+    u64 root;
+    struct zpool *z;
+    u8 *ind[4]; u64 indat[4];       /* the last indirect block of each level */
+    char mountfrom[300], label[64];
+};
+
+typedef int dirfn(void *arg, const char *name, int len, u64 ino);
+
+static int fs_block(struct bfs *f, int lev, u64 at)
+{
+    if (!f->ind[lev] && !(f->ind[lev] = balloc(f->bs))) return -1;
+    if (f->indat[lev] == at) return 0;
+    f->indat[lev] = 0;
+    if (dread(&f->p, at, f->bs, f->ind[lev])) return -1;
+    f->indat[lev] = at;
+    return 0;
+}
+
+/* UFS2 */
+
+static int ufs_mount(struct bfs *f)
+{
+    u8 *s = balloc(8192);
+    if (!s || dread(&f->p, 65536, 8192, s) || g32(s + 1372) != 0x19540119) { bfree(s, 8192); return -1; }
+    f->bs = g32(s + 48); f->fsize = g32(s + 52); f->iblk = g32(s + 16); f->ipg = g32(s + 184); f->fpg = g32(s + 188);
+    if (f->bs < 4096 || f->bs > 65536 || f->bs & (f->bs - 1) || !f->ipg || f->fsize < 512) return -1;
+    for (f->bsh = 0; 1u << f->bsh < f->bs; f->bsh++) {}
+    b_cpy(f->label, (char *)s + 680, 33);
+    f->root = 2;
+    bfree(s, 8192);
+    return 0;
+}
+
+static int ufs_iget(struct bfs *f, u64 ino, struct node *n)
+{
+    u32 cg = (u32)ino / f->ipg, in = (u32)ino % f->ipg;
+    if (ino >> 32 || dread(&f->p, ((u64)cg * f->fpg + f->iblk) * f->fsize + (u64)in * 256, 256, n->raw)) return -1;
+    n->mode = g16(n->raw);
+    n->size = g64(n->raw + 16);
+    return 0;
+}
+
+/* where a block of the file is, in bytes; 0 for a hole, 1 when it cannot be read */
+static u64 ufs_bmap(struct bfs *f, struct node *n, u64 lbn)
+{
+    int sh = f->bsh - 3, lev;
+    u64 b;
+    if (lbn < 12) return g64(n->raw + 112 + 8 * lbn) * f->fsize;
+    lbn -= 12;
+    for (lev = 0; lev < 3; lev++) {
+        if (lbn >> (sh * (lev + 1)) == 0) break;
+        lbn -= (u64)1 << (sh * (lev + 1));
+    }
+    if (lev == 3) return 1;
+    for (b = g64(n->raw + 208 + 8 * lev) * f->fsize; b; ) {
+        if (fs_block(f, lev, b)) return 1;
+        b = g64(f->ind[lev] + ((lbn >> (sh * lev) & ((1u << sh) - 1)) << 3)) * f->fsize;
+        if (lev-- == 0) break;
+    }
+    return b;
+}
+
+/* ext2, 3 and 4 */
+
+static int ext_mount(struct bfs *f)
+{
+    u8 s[1024];
+    u32 inc;
+    if (dread(&f->p, 1024, 1024, s) || g16(s + 56) != 0xef53) return -1;
+    inc = g32(s + 96);
+    if (g32(s + 24) > 6 || inc & ~(0x2u | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x2000 | 0x4000)) return -1;
+    f->bsh = 10 + g32(s + 24); f->bs = 1u << f->bsh;
+    f->ipg = g32(s + 40); f->first = g32(s + 20);
+    f->isize = g32(s + 76) ? g16(s + 88) : 128;
+    f->dsize = inc & 0x80 ? g16(s + 254) : 32;
+    if (!f->ipg || f->isize < 128 || f->dsize < 32) return -1;
+    b_cpy(f->label, (char *)s + 120, 17);
+    f->root = 2;
+    return 0;
+}
+
+static int ext_iget(struct bfs *f, u64 ino, struct node *n)
+{
+    u32 g = (u32)(ino - 1) / f->ipg, in = (u32)(ino - 1) % f->ipg;
+    u8 d[64];
+    u64 t;
+    if (!ino || ino >> 32 || dread(&f->p, ((u64)(f->first + 1) << f->bsh) + (u64)g * f->dsize, f->dsize < 64 ? f->dsize : 64, d)) return -1;
+    t = g32(d + 8) | (f->dsize >= 64 ? (u64)g32(d + 0x28) << 32 : 0);
+    if (dread(&f->p, (t << f->bsh) + (u64)in * f->isize, 128, n->raw)) return -1;
+    n->mode = g16(n->raw);
+    n->size = g32(n->raw + 4) | (u64)g32(n->raw + 108) << 32;
+    return 0;
+}
+
+static u64 ext_bmap(struct bfs *f, struct node *n, u64 lbn)
+{
+    int sh = f->bsh - 2, lev;
+    u64 b;
+    if (g32(n->raw + 32) & 0x80000) {       /* extents */
+        const u8 *h = n->raw + 40, *e;
+        int i, k, depth = g16(h + 6);
+        if (depth > 3) return 1;
+        for (;;) {
+            if (g16(h) != 0xf30a) return 1;
+            k = g16(h + 2);
+            e = 0;
+            for (i = 1; i <= k && g32(h + 12 * i) <= lbn; i++) e = h + 12 * i;
+            if (!e) return 0;
+            if (depth == 0) {
+                u32 len = g16(e + 4), hole = len > 32768;
+                if (hole) len -= 32768;
+                if (lbn - g32(e) >= len || hole) return 0;
+                return ((g32(e + 8) | (u64)g16(e + 6) << 32) + lbn - g32(e)) << f->bsh;
+            }
+            depth--;
+            if (fs_block(f, depth, (g32(e + 4) | (u64)g16(e + 8) << 32) << f->bsh)) return 1;
+            h = f->ind[depth];
+        }
+    }
+    if (lbn < 12) return (u64)g32(n->raw + 40 + 4 * lbn) << f->bsh;
+    lbn -= 12;
+    for (lev = 0; lev < 3; lev++) {
+        if (lbn >> (sh * (lev + 1)) == 0) break;
+        lbn -= (u64)1 << (sh * (lev + 1));
+    }
+    if (lev == 3) return 1;
+    for (b = (u64)g32(n->raw + 88 + 4 * lev) << f->bsh; b; ) {
+        if (fs_block(f, lev, b)) return 1;
+        b = (u64)g32(f->ind[lev] + ((lbn >> (sh * lev) & ((1u << sh) - 1)) << 2)) << f->bsh;
+        if (lev-- == 0) break;
+    }
+    return b;
+}
+
+/* ---- ZFS: one disk or a mirror; the newest uberblock whose tree can be read ---- */
+
+struct zc { u64 at, birth; u32 n, cap; u32 used; u8 *b; };
+#define Z_CACHE 32
+struct zpool {
+    struct part *p;
+    char name[256], ds[256];
+    struct zc c[Z_CACHE];
+    u32 tick;
+    u8 mos[1024], os[1024];         /* the meta dnodes of the pool and of the root's dataset */
+    struct zst *zst;
+    const char *err;
+};
+
+static void fletcher4(const u8 *p, u32 n, u64 *c)
+{
+    u64 a = 0, b = 0, d = 0, e = 0;
+    u32 i;
+    for (i = 0; i + 4 <= n; i += 4) { a += g32(p + i); b += a; d += b; e += d; }
+    c[0] = a; c[1] = b; c[2] = d; c[3] = e;
+}
+
+static int lz4(const u8 *s, u32 n, u8 *d, u32 cap)
+{
+    const u8 *e = s + n;
+    u8 *o = d, *oe = d + cap;
+    while (s < e) {
+        u32 t = *s++, l = t >> 4, off;
+        if (l == 15) do { if (s >= e) return -1; l += *s; } while (*s++ == 255);
+        if (l > (u32)(e - s) || l > (u32)(oe - o)) return -1;
+        memcpy(o, s, l); o += l; s += l;
+        if (s >= e) break;
+        if (e - s < 2) return -1;
+        off = s[0] | s[1] << 8; s += 2;
+        l = (t & 15) + 4;
+        if (l == 19) do { if (s >= e) return -1; l += *s; } while (*s++ == 255);
+        if (!off || off > (u32)(o - d) || l > (u32)(oe - o)) return -1;
+        while (l--) { *o = *(o - off); o++; }
+    }
+    return o == oe ? 0 : -1;
+}
+
+static int lzjb(const u8 *s, u32 n, u8 *d, u32 cap)
+{
+    const u8 *e = s + n;
+    u8 *o = d, *oe = d + cap;
+    u32 map = 0, bit = 128;
+    while (o < oe) {
+        if ((bit <<= 1) == 256) { if (s >= e) return -1; bit = 1; map = *s++; }
+        if (map & bit) {
+            u32 l, off;
+            if (e - s < 2) return -1;
+            l = (s[0] >> 2) + 3; off = (s[0] << 8 | s[1]) & 1023; s += 2;
+            if (!off || off > (u32)(o - d)) return -1;
+            while (l-- && o < oe) { *o = *(o - off); o++; }
+        } else { if (s >= e) return -1; *o++ = *s++; }
+    }
+    return 0;
+}
+
+static int zle(const u8 *s, u32 n, u8 *d, u32 cap)
+{
+    const u8 *e = s + n;
+    u8 *o = d, *oe = d + cap;
+    while (s < e && o < oe) {
+        u32 l = 1 + *s++;
+        if (l <= 64) { if (l > (u32)(e - s) || l > (u32)(oe - o)) return -1; while (l--) *o++ = *s++; }
+        else { l -= 64; while (l-- && o < oe) *o++ = 0; }
+    }
+    return o == oe ? 0 : -1;
+}
+
+/* zlib, for a dataset with compression=gzip */
+struct bz { const u8 *s, *e; u32 w; int k; };
+static int bz_bits(struct bz *b, int n)
+{
+    int v;
+    while (b->k < n) { if (b->s >= b->e) return -1; b->w |= (u32)*b->s++ << b->k; b->k += 8; }
+    v = b->w & ((1u << n) - 1); b->w >>= n; b->k -= n;
+    return v;
+}
+struct bh { u16 cnt[16], sym[288]; };
+static void bh_make(struct bh *h, const u8 *l, int n)
+{
+    u16 at[16];
+    int i;
+    for (i = 0; i < 16; i++) h->cnt[i] = 0;
+    for (i = 0; i < n; i++) h->cnt[l[i]]++;
+    h->cnt[0] = 0;
+    for (at[1] = 0, i = 1; i < 15; i++) at[i + 1] = at[i] + h->cnt[i];
+    for (i = 0; i < n; i++) if (l[i]) h->sym[at[l[i]]++] = i;
+}
+static int bh_get(struct bz *b, const struct bh *h)
+{
+    int code = 0, first = 0, at = 0, i, v;
+    for (i = 1; i < 16; i++) {
+        if ((v = bz_bits(b, 1)) < 0) return -1;
+        code |= v;
+        if (code - h->cnt[i] < first) return h->sym[at + code - first];
+        at += h->cnt[i]; first = (first + h->cnt[i]) << 1; code <<= 1;
+    }
+    return -1;
+}
+static int zlib(const u8 *s, u32 n, u8 *d, u32 cap)
+{
+    static const u16 lb[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+    static const u8 lx[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+    static const u16 db[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+    static const u8 ord[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+    static struct bh hl, hd;
+    struct bz b = { s + 2, s + n, 0, 0 };
+    u8 l[320], *o = d, *oe = d + cap;
+    int last, type, i, k, nl, nd, nc;
+    if (n < 6) return -1;
+    do {
+        last = bz_bits(&b, 1); type = bz_bits(&b, 2);
+        if (last < 0 || type < 0 || type == 3) return -1;
+        if (type == 0) {
+            u32 c;
+            b.w = 0; b.k = 0;
+            if (b.e - b.s < 4) return -1;
+            c = g16(b.s); b.s += 4;
+            if (c > (u32)(b.e - b.s) || c > (u32)(oe - o)) return -1;
+            memcpy(o, b.s, c); o += c; b.s += c;
+            continue;
+        }
+        if (type == 1) {
+            for (i = 0; i < 288; i++) l[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+            bh_make(&hl, l, 288);
+            for (i = 0; i < 30; i++) l[i] = 5;
+            bh_make(&hd, l, 30);
+        } else {
+            nl = bz_bits(&b, 5) + 257; nd = bz_bits(&b, 5) + 1; nc = bz_bits(&b, 4) + 4;
+            if (nl > 286 || nd > 30 || nc < 4) return -1;
+            for (i = 0; i < 19; i++) l[i] = 0;
+            for (i = 0; i < nc; i++) l[ord[i]] = bz_bits(&b, 3);
+            bh_make(&hl, l, 19);
+            for (i = 0; i < nl + nd; ) {
+                int v = bh_get(&b, &hl), r, x;
+                if (v < 0) return -1;
+                if (v < 16) { l[i++] = v; continue; }
+                if (v == 16 && !i) return -1;
+                x = v == 16 ? l[i - 1] : 0;
+                r = v == 16 ? 3 + bz_bits(&b, 2) : v == 17 ? 3 + bz_bits(&b, 3) : 11 + bz_bits(&b, 7);
+                if (i + r > nl + nd) return -1;
+                while (r--) l[i++] = x;
+            }
+            bh_make(&hl, l, nl);
+            bh_make(&hd, l + nl, nd);
+        }
+        while ((k = bh_get(&b, &hl)) != 256) {
+            u32 len, off;
+            if (k < 0) return -1;
+            if (k < 256) { if (o >= oe) return -1; *o++ = k; continue; }
+            if ((k -= 257) > 28) return -1;
+            len = lb[k] + bz_bits(&b, lx[k]);
+            if ((k = bh_get(&b, &hd)) < 0 || k > 29) return -1;
+            off = db[k] + bz_bits(&b, k < 4 ? 0 : k / 2 - 1);
+            if (off > (u32)(o - d) || len > (u32)(oe - o)) return -1;
+            while (len--) { *o = *(o - off); o++; }
+        }
+    } while (!last);
+    return o == oe ? 0 : -1;
+}
+
+/* one frame without its magic, after ZFS's own eight bytes */
+static int zfs_zstd(struct zpool *z, const u8 *s, u32 n, u8 *d, u32 cap)
+{
+    struct zst *t = z->zst;
+    const u8 *e;
+    u32 clen, fhd, last;
+    if (n < 9) return -1;
+    clen = (u32)s[0] << 24 | s[1] << 16 | s[2] << 8 | s[3];
+    s += 8;
+    if (clen < 2 || clen > n - 8) return -1;
+    e = s + clen;
+    if (!t && !(t = z->zst = balloc(sizeof *t))) return -1;
+    t->w = d; t->wn = 0; t->cap = t->lim = cap;
+    t->rep[0] = 1; t->rep[1] = 4; t->rep[2] = 8;
+    t->hufok = t->llok = t->ofok = t->mlok = 0;
+    fhd = *s++;
+    if (fhd & 8) return -1;
+    if (!(fhd >> 5 & 1)) s++;
+    s += "\0\1\2\4"[fhd & 3];
+    s += fhd >> 6 ? 1 << (fhd >> 6) : fhd >> 5 & 1;
+    do {
+        u32 h, size, type;
+        if (e - s < 3) return -1;
+        h = s[0] | s[1] << 8 | s[2] << 16; s += 3;
+        last = h & 1; type = h >> 1 & 3; size = h >> 3;
+        if (type == 3 || size > 131072 || (type == 1 ? 1 : size) > (u32)(e - s)) return -1;
+        if (type == 2) { if (z_block(t, s, size)) return -1; s += size; }
+        else {
+            if (size > cap - t->wn) return -1;
+            if (type) memset(d + t->wn, *s++, size); else { memcpy(d + t->wn, s, size); s += size; }
+            t->wn += size;
+        }
+    } while (!last);
+    return t->wn == cap ? 0 : -1;
+}
+
+static int bp_hole(const u8 *bp) { u32 i; for (i = 0; i < 48; i++) if (bp[i]) return 0; return 1; }
+
+static int zio_raw(struct zpool *z, const u8 *bp, u8 *buf, u32 n, int depth)
+{
+    u64 prop = g64(bp + 48), c[4];
+    int k;
+    for (k = 0; k < 3; k++) {
+        u64 w0 = g64(bp + 16 * k), w1 = g64(bp + 16 * k + 8);
+        if (!w1 && !w0) continue;
+        if ((w0 >> 32 & 0xffffff) != 0) { z->err = "the pool has more than one top-level disk"; continue; }
+        if (w1 >> 63) {         /* a gang block: its header has three more */
+            u8 g[512];
+            u32 at = 0, i;
+            if (depth > 2 || dread(z->p, ((w1 & ~((u64)1 << 63)) << 9) + 0x400000, 512, g)) continue;
+            for (i = 0; i < 3 && at < n; i++) {
+                u32 pn;
+                if (bp_hole(g + 128 * i)) continue;
+                pn = ((u32)(g64(g + 128 * i + 48) >> 16 & 0xffff) + 1) << 9;
+                if (pn > n - at || zio_raw(z, g + 128 * i, buf + at, pn, depth + 1)) break;
+                at += pn;
+            }
+            if (at == n) return 0;
+            continue;
+        }
+        if (dread(z->p, (w1 << 9) + 0x400000, n, buf)) continue;
+        if ((prop >> 40 & 0xff) == 7) {
+            fletcher4(buf, n, c);
+            if (c[0] != g64(bp + 96) || c[1] != g64(bp + 104) || c[2] != g64(bp + 112) || c[3] != g64(bp + 120)) continue;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/* a block, unpacked, from the cache or the disk; good until 32 others have been read */
+static const u8 *zio(struct zpool *z, const u8 *bp, u32 *size)
+{
+    u64 prop = g64(bp + 48), at = g64(bp + 8), birth = g64(bp + 80);
+    u32 lsize, psize, comp = prop >> 32 & 0x7f, i, k, bad;
+    struct zc *c = 0;
+    u8 em[112], *src = 0;
+    if (prop >> 39 & 1) {       /* the data is in the pointer itself */
+        lsize = (u32)(prop & 0x1ffffff) + 1; psize = (u32)(prop >> 25 & 0x7f) + 1;
+        if (psize > 112 || (prop >> 40 & 0xff) != 0) return 0;
+        for (i = k = 0; i < 16; i++) if (i != 6 && i != 10) { memcpy(em + k, bp + 8 * i, 8); k += 8; }
+        src = em; at = 0;
+    } else {
+        lsize = ((u32)(prop & 0xffff) + 1) << 9; psize = ((u32)(prop >> 16 & 0xffff) + 1) << 9;
+        if (prop >> 61 & 1) { z->err = "the pool is encrypted"; return 0; }
+        if (!(prop >> 63)) { z->err = "the pool is from a big-endian machine"; return 0; }
+        for (i = 0; i < Z_CACHE; i++) if (z->c[i].at == at && z->c[i].birth == birth && z->c[i].n == lsize) { z->c[i].used = ++z->tick; *size = lsize; return z->c[i].b; }
+    }
+    for (i = 0; i < Z_CACHE; i++) if (!c || z->c[i].used < c->used) c = &z->c[i];
+    c->at = c->birth = 0;
+    if (c->cap < lsize) { bfree(c->b, c->cap); c->cap = 0; if (!(c->b = balloc(lsize))) return 0; c->cap = lsize; }
+    if (!src) {
+        if (comp == 2) { if (zio_raw(z, bp, c->b, lsize, 0)) return 0; }
+        else {
+            if (!(src = balloc(psize))) return 0;
+            if (zio_raw(z, bp, src, psize, 0)) { bfree(src, psize); return 0; }
+        }
+    }
+    if (src) {
+        u32 n = psize;
+        if (comp == 15) { n = (u32)src[0] << 24 | src[1] << 16 | src[2] << 8 | src[3]; bad = n > psize - 4 || lz4(src + 4, n, c->b, lsize); }
+        else if (comp == 3 || comp == 1) bad = lzjb(src, n, c->b, lsize);
+        else if (comp >= 5 && comp <= 13) bad = zlib(src, n, c->b, lsize);
+        else if (comp == 14) bad = zle(src, n, c->b, lsize);
+        else if (comp == 16) bad = zfs_zstd(z, src, n, c->b, lsize);
+        else if (comp == 2 && n >= lsize) { memcpy(c->b, src, lsize); bad = 0; }
+        else { z->err = "a compression mag-boot does not have"; bad = 1; }
+        if (src != em) bfree(src, psize);
+        if (bad) return 0;
+    }
+    c->at = at; c->birth = birth; c->n = lsize; c->used = ++z->tick;
+    *size = lsize;
+    return c->b;
+}
+
+/* len bytes at off of what the dnode dn has */
+static int dn_read(struct zpool *z, const u8 *dn, u64 off, u64 len, void *buf)
+{
+    static const u8 none[128];
+    u32 dbs = (u32)g16(dn + 8) << 9, ish = dn[1] - 7, levels = dn[2], nbp = dn[3], lev, size;
+    u64 max = g64(dn + 16);
+    u8 *out = buf;
+    if (!dbs || !levels || levels > 7 || !nbp) return -1;
+    while (len) {
+        u64 blk = 0;
+        u32 in, n;
+        const u8 *bp, *b;
+        if (max) { u32 sh = 0; if (dbs & (dbs - 1)) return -1; while (1u << sh < dbs) sh++; blk = off >> sh; in = (u32)off & (dbs - 1); }
+        else { if (off >= dbs) return -1; in = (u32)off; }
+        if (blk > max || blk >> (ish * (levels - 1)) >= nbp) return -1;
+        bp = dn + 64 + 128 * (u32)(blk >> (ish * (levels - 1)));
+        for (lev = levels - 1; lev && !bp_hole(bp); lev--) {
+            if (!(b = zio(z, bp, &size))) return -1;
+            bp = b + 128 * ((u32)(blk >> (ish * (lev - 1))) & ((1u << ish) - 1));
+        }
+        if (lev) bp = none;
+        n = dbs - in;
+        if (n > len) n = (u32)len;
+        if (bp_hole(bp)) memset(out, 0, n);
+        else { if (!(b = zio(z, bp, &size)) || size < in + n) return -1; memcpy(out, b + in, n); }
+        off += n; out += n; len -= n;
+    }
+    return 0;
+}
+
+static int dn_get(struct zpool *z, const u8 *meta, u64 obj, u8 *raw, u8 *spill)
+{
+    if (dn_read(z, meta, obj << 9, 512, raw) || !raw[0]) return -1;
+    if (raw[12]) {
+        u32 size = (raw[12] + 1u) << 9;
+        if (dn_read(z, meta, (obj << 9) + 512, 512, raw + 512)) return -1;
+        if (spill && dn_read(z, meta, (obj << 9) + size - 128, 128, spill)) return -1;
+    } else if (spill) memcpy(spill, raw + 384, 128);
+    return 0;
+}
+
+/* every name of a ZAP object with its first number */
+static int zap_walk(struct zpool *z, const u8 *dn, dirfn *fn, void *arg)
+{
+    u32 bs = (u32)g16(dn + 8) << 9, i, k;
+    u8 *b = balloc(bs);
+    u64 max = g64(dn + 16), blk;
+    int r = -1;
+    if (!b || dn_read(z, dn, 0, bs, b)) goto out;
+    if (g64(b) == 0x8000000000000003ull) {
+        for (i = 64; i + 64 <= bs; i += 64)
+            if (b[i + 14] && (r = fn(arg, (char *)b + i + 14, b_len((char *)b + i + 14), g64(b + i))) > 0) goto out;
+        r = 0;
+        goto out;
+    }
+    if (g64(b) != 0x8000000000000001ull) goto out;
+    for (blk = 1; blk <= max; blk++) {
+        u32 at = 48 + 2 * (bs >> 5), nch = (bs - 2 * (bs >> 5)) / 24 - 2;
+        if (dn_read(z, dn, blk * bs, bs, b)) goto out;
+        if (g64(b) != 0x8000000000000000ull || g32(b + 24) != 0x2ab1eaf) continue;
+        for (i = 0; i < nch; i++) {
+            const u8 *c = b + at + 24 * i;
+            char name[257];
+            u64 v = 0;
+            u32 len, ch, got;
+            if (c[0] != 252) continue;
+            len = g16(c + 6);
+            if (len > 256) continue;
+            for (got = 0, ch = g16(c + 4); got < len && ch < nch; ch = g16(b + at + 24 * ch + 22))
+                for (k = 0; k < 21 && got < len; k++) name[got++] = b[at + 24 * ch + 1 + k];
+            if (got) name[got - 1] = 0; else name[0] = 0;
+            ch = g16(c + 8);
+            if (ch < nch) for (k = 0; k < c[1] && k < 8; k++) v = v << 8 | b[at + 24 * ch + 1 + k];
+            if ((r = fn(arg, name, b_len(name), v)) > 0) goto out;
+        }
+    }
+    r = 0;
+out:
+    bfree(b, bs);
+    return r;
+}
+
+struct find { const char *name; int len; u64 ino; char *out; };
+static int find_fn(void *a, const char *name, int len, u64 ino)
+{
+    struct find *f = a;
+    int i;
+    if (len != f->len) return 0;
+    for (i = 0; i < len; i++) if (name[i] != f->name[i]) return 0;
+    f->ino = ino;
+    return 1;
+}
+static int byval_fn(void *a, const char *name, int len, u64 ino)
+{
+    struct find *f = a;
+    (void)len;
+    if (ino != f->ino) return 0;
+    b_cpy(f->out, name, 256);
+    return 1;
+}
+static int zap_get(struct zpool *z, const u8 *dn, const char *name, u64 *v)
+{
+    struct find f = { name, b_len(name), 0, 0 };
+    if (zap_walk(z, dn, find_fn, &f) <= 0) return -1;
+    *v = f.ino;
+    return 0;
+}
+
+/* the dataset obj, its name in ds and its file system's meta dnode in os */
+static int zfs_dataset(struct zpool *z, u64 obj)
+{
+    u8 dn[1024], dd[1024];
+    const u8 *b;
+    char name[256], old[256];
+    u64 dir;
+    u32 size, hops;
+    if (dn_get(z, z->mos, obj, dn, 0)) return -1;
+    b = dn + 64 + 128 * dn[3];
+    dir = g64(b);
+    if (!(b = zio(z, b + 128, &size)) || size < 1024) return -1;
+    memcpy(z->os, b, 1024 < size ? 512 : size);
+    z->ds[0] = 0;
+    for (hops = 0; dir && hops < 32; hops++) {
+        struct find f = { 0, 0, dir, name };
+        u64 parent, kids;
+        if (dn_get(z, z->mos, dir, dd, 0)) return -1;
+        if (!(parent = g64(dd + 64 + 128 * dd[3] + 16))) break;
+        if (dn_get(z, z->mos, parent, dd, 0)) return -1;
+        kids = g64(dd + 64 + 128 * dd[3] + 32);
+        if (dn_get(z, z->mos, kids, dn, 0) || zap_walk(z, dn, byval_fn, &f) <= 0) return -1;
+        b_cpy(old, z->ds, sizeof old);
+        b_cpy(z->ds, "/", sizeof z->ds); b_cat(z->ds, name, sizeof z->ds); b_cat(z->ds, old, sizeof z->ds);
+        dir = parent;
+    }
+    return 0;
+}
+
+/* a string or a number of the label's nvlist, by its name: XDR, so each pair says how long it is */
+static int nv_find(const u8 *p, const u8 *e, const char *name, u32 type, const u8 **val)
+{
+#define BE32(q) ((u32)(q)[0] << 24 | (q)[1] << 16 | (q)[2] << 8 | (q)[3])
+    size_t n = b_len(name);
+    p += 12;        /* encoding, version, flags */
+    while (p + 16 <= e && BE32(p)) {
+        u32 size = BE32(p), len = BE32(p + 8), i;
+        const u8 *q = p + 12 + ((len + 3) & ~3u);
+        if (size < 20 || size > (u32)(e - p) || len > size) return -1;
+        for (i = 0; i < len && i < n && p[12 + i] == (u8)name[i]; i++) {}
+        if (i == n && len == n && BE32(q) == type) { *val = q + 8; return 0; }
+        p += size;
+    }
+    return -1;
+}
+
+static int zfs_mount(struct bfs *f)
+{
+    struct zpool *z = balloc(sizeof *z);
+    u8 *l = balloc(262144), dn[1024];
+    const u8 *v, *b;
+    u64 cap = ~(u64)0, rootds, bootfs = 0, obj, labels[4];
+    u32 size, k, i, tries;
+    if (!z || !l || f->p.len < 0x4000000) return -1;
+    z->p = &f->p;
+    labels[0] = 0; labels[1] = 262144;
+    labels[2] = (f->p.len & ~(u64)262143) - 524288; labels[3] = labels[2] + 262144;
+    for (k = 0; k < 4; k++) {
+        if (dread(&f->p, labels[k], 262144, l) || nv_find(l + 16384, l + 131072, "name", 9, &v) || BE32(v) > 255) continue;
+        memcpy(z->name, v + 4, BE32(v));
+        break;
+    }
+    if (k == 4) goto no;
+    for (i = 16384; i < 131072 - 8; i += 4) if (BE32(l + i) == 5 && !memcmp(l + i + 4, "raidz", 5)) { put("mag-boot: a raidz pool, which it cannot read\n"); goto no; }
+    /* newest first, until one's tree reads: a torn write leaves the one before it */
+    for (tries = 0; tries < 16; tries++) {
+        u64 best = 0;
+        const u8 *ub = 0;
+        for (i = 131072; i < 262144; i += 1024)
+            if (g64(l + i) == 0x00bab10c && g64(l + i + 16) < cap && g64(l + i + 16) > best) { best = g64(l + i + 16); ub = l + i; }
+        if (!ub) break;
+        cap = best;
+        if (!(b = zio(z, ub + 40, &size)) || size < 1024) continue;
+        memcpy(z->mos, b, 512);
+        if (dn_get(z, z->mos, 1, dn, 0) || zap_get(z, dn, "root_dataset", &rootds)) continue;
+        if (!zap_get(z, dn, "pool_props", &obj) && !dn_get(z, z->mos, obj, dn, 0)) zap_get(z, dn, "bootfs", &bootfs);
+        if (!bootfs) { put("mag-boot: the pool "); put(z->name); put(" has no bootfs\n"); goto no; }
+        if (zfs_dataset(z, bootfs) || dn_get(z, z->os, 1, dn, 0) || zap_get(z, dn, "ROOT", &f->root)) continue;
+        f->z = z;
+        b_cpy(f->mountfrom, "zfs:", sizeof f->mountfrom);
+        b_cat(f->mountfrom, z->name, sizeof f->mountfrom); b_cat(f->mountfrom, z->ds, sizeof f->mountfrom);
+        bfree(l, 262144);
+        return 0;
+    }
+    if (z->err) { put("mag-boot: "); put(z->name); put(": "); put(z->err); put("\n"); }
+no:
+    bfree(l, 262144);
+    return -1;
+}
+
+static int zfs_iget(struct bfs *f, u64 ino, struct node *n)
+{
+    struct zpool *z = f->z;
+    const u8 *b;
+    u32 size;
+    if (dn_get(z, z->os, ino, n->raw, n->spill)) return -1;
+    b = n->raw + 64 + 128 * n->raw[3];
+    if (n->raw[4] == 44) {      /* system attributes: a header, then mode and size first, as ZFS always lays them */
+        if (!g16(n->raw + 10)) { if (!(n->raw[7] & 4) || !(b = zio(z, n->spill, &size))) return -1; }
+        if (g32(b) != 0x2f505a) return -1;
+        b += (g16(b + 4) >> 10 & 63) << 3;
+        n->mode = (u32)g64(b); n->size = g64(b + 8);
+    } else if (n->raw[4] == 17) { n->mode = (u32)g64(b + 72); n->size = g64(b + 80); }
+    else return -1;
+    return 0;
+}
+
+static int zfs_link(struct bfs *f, struct node *n, char *buf)
+{
+    const u8 *b = n->raw + 64 + 128 * n->raw[3];
+    u32 size, hdr;
+    if (n->raw[4] == 44) {      /* the last attribute, in the bonus, or alone in the spill block; its length is the header's last */
+        u32 have = g16(n->raw + 10), k;
+        hdr = (g16(b + 4) >> 10 & 63) << 3;
+        for (k = hdr - 2; k >= 6 && !g16(b + k); k -= 2) {}
+        if (have >= n->size + hdr + 16 && k >= 6 && g16(b + k) == n->size) { memcpy(buf, b + have - n->size, n->size); return 0; }
+        if (!(n->raw[7] & 4) || !(b = zio(f->z, n->spill, &size))) return -1;
+        hdr = (g16(b + 4) >> 10 & 63) << 3;
+        if (hdr + n->size > size) return -1;
+        memcpy(buf, b + hdr, n->size);
+        return 0;
+    }
+    if (n->size + 264 <= g16(n->raw + 10)) { memcpy(buf, b + 264, n->size); return 0; }
+    return dn_read(f->z, n->raw, 0, n->size, buf);
+}
+
+/* ---- the same for all of them ---- */
+
+static int fs_mount(struct bfs *f, struct part *p)
+{
+    memset(f, 0, sizeof *f);
+    f->p = *p;
+    if (!ufs_mount(f)) f->kind = F_UFS;
+    else if (!ext_mount(f)) f->kind = F_EXT;
+    else if (!zfs_mount(f)) f->kind = F_ZFS;
+    return f->kind ? 0 : -1;
+}
+
+static int fs_iget(struct bfs *f, u64 ino, struct node *n)
+{
+    n->ino = ino;
+    return f->kind == F_UFS ? ufs_iget(f, ino, n) : f->kind == F_EXT ? ext_iget(f, ino, n) : zfs_iget(f, ino, n);
+}
+
+static int fs_read(struct bfs *f, struct node *n, u64 off, u64 len, void *buf)
+{
+    u8 *b = buf;
+    if (off > n->size || len > n->size - off) return -1;
+    if (f->kind == F_ZFS) return dn_read(f->z, n->raw, off, len, buf);
+    while (len) {
+        u64 lbn = off >> f->bsh, at = f->kind == F_UFS ? ufs_bmap(f, n, lbn) : ext_bmap(f, n, lbn), next;
+        u32 in = (u32)off & (f->bs - 1);
+        u64 run = f->bs - in;
+        if (at == 1) return -1;
+        while (at && run < len && run < 1048576) {      /* blocks that follow each other go in one read */
+            next = f->kind == F_UFS ? ufs_bmap(f, n, (off + run) >> f->bsh) : ext_bmap(f, n, (off + run) >> f->bsh);
+            if (next != at + in + run) break;
+            run += f->bs;
+        }
+        if (run > len) run = len;
+        if (!at) memset(b, 0, run); else if (dread(&f->p, at + in, run, b)) return -1;
+        off += run; b += run; len -= run;
+    }
+    return 0;
+}
+
+static int fs_link(struct bfs *f, struct node *n, char *buf, size_t cap)
+{
+    if (n->size >= cap) return -1;
+    buf[n->size] = 0;
+    if (f->kind == F_ZFS) return zfs_link(f, n, buf);
+    if (f->kind == F_UFS && n->size < 120 && !g64(n->raw + 24)) { memcpy(buf, n->raw + 112, n->size); return 0; }
+    if (f->kind == F_EXT && n->size < 60 && !(g32(n->raw + 32) & 0x80000)) { memcpy(buf, n->raw + 40, n->size); return 0; }
+    return fs_read(f, n, 0, n->size, buf);
+}
+
+static int fs_dir(struct bfs *f, struct node *n, dirfn *fn, void *arg)
+{
+    u64 off;
+    u8 *b;
+    int r = 0;
+    if ((n->mode & N_FMT) != N_DIR) return -1;
+    if (f->kind == F_ZFS) return zap_walk(f->z, n->raw, fn, arg);
+    if (!(b = balloc(f->bs))) return -1;
+    for (off = 0; off < n->size && r <= 0; off += f->bs) {
+        u32 len = n->size - off < f->bs ? (u32)(n->size - off) : f->bs, i, rec;
+        if (fs_read(f, n, off, len, b)) { r = -1; break; }
+        for (i = 0; i + 8 <= len; i += rec) {
+            u32 nl = f->kind == F_UFS ? b[i + 7] : b[i + 6];
+            rec = g16(b + i + 4);
+            if (rec < 8 || i + rec > len) break;
+            if (g32(b + i) && nl && nl + 8 <= rec && !(nl == 1 && b[i + 8] == '.') && !(nl == 2 && b[i + 8] == '.' && b[i + 9] == '.'))
+                if ((r = fn(arg, (char *)b + i + 8, nl, g32(b + i))) > 0) break;
+        }
+    }
+    bfree(b, f->bs);
+    return r;
+}
+
+/* a path to its node, through symbolic links */
+static int fs_walk(struct bfs *f, const char *path, struct node *n)
+{
+    u64 up[32];
+    int depth = 0, links = 0;
+    char left[1024], tmp[1024];
+    const char *p = left;
+    b_cpy(left, path, sizeof left);
+    up[0] = f->root;
+    if (fs_iget(f, f->root, n)) return -1;
+    for (;;) {
+        struct find d;
+        while (*p == '/') p++;
+        if (!*p) return 0;
+        d.name = p;
+        for (d.len = 0; p[d.len] && p[d.len] != '/'; d.len++) {}
+        p += d.len;
+        if (d.len == 1 && d.name[0] == '.') continue;
+        if (d.len == 2 && d.name[0] == '.' && d.name[1] == '.') { if (depth) depth--; if (fs_iget(f, up[depth], n)) return -1; continue; }
+        if (fs_dir(f, n, find_fn, &d) <= 0) return -1;
+        if (f->kind == F_ZFS) d.ino &= ((u64)1 << 48) - 1;
+        if (fs_iget(f, d.ino, n)) return -1;
+        if ((n->mode & N_FMT) == N_LNK) {
+            if (++links > 8 || fs_link(f, n, tmp, sizeof tmp)) return -1;
+            b_cat(tmp, p, sizeof tmp);
+            memcpy(left, tmp, sizeof left);
+            p = left;
+            if (*p == '/') depth = 0;
+            if (fs_iget(f, up[depth], n)) return -1;
+            continue;
+        }
+        if (depth < 31) up[++depth] = d.ino; else return -1;
+    }
+}
+
+/* a whole file with a NUL after it */
+static u8 *fs_slurp(struct bfs *f, const char *path, u64 *len)
+{
+    struct node n;
+    u8 *b;
+    if (fs_walk(f, path, &n) || (n.mode & N_FMT) != N_REG || n.size > 1u << 30 || !(b = balloc(n.size + 1))) return 0;
+    if (fs_read(f, &n, 0, n.size, b)) { bfree(b, n.size + 1); return 0; }
+    b[n.size] = 0;
+    if (len) *len = n.size;
+    return b;
+}
+
+/* ---- the kernel's environment and what loader.conf asks for ---- */
+
+#define B_MAXENV 600
+static char *env[B_MAXENV];
+static int nenv;
+
+static int env_at(const char *name)
+{
+    size_t n = b_len(name);
+    int i;
+    for (i = 0; i < nenv; i++) if (b_pre(env[i], name) && env[i][n] == '=') return i;
+    return -1;
+}
+static const char *env_get(const char *name) { int i = env_at(name); return i < 0 ? 0 : env[i] + b_len(name) + 1; }
+static void env_unset(const char *name) { int i = env_at(name); if (i >= 0) env[i] = env[--nenv]; }
+static void env_set(const char *name, const char *v)
+{
+    int i = env_at(name);
+    size_t n = b_len(name) + b_len(v) + 2;
+    char *s;
+    if (i < 0) { if (nenv == B_MAXENV) return; i = nenv++; env[i] = 0; }
+    if (!(s = balloc(n))) { env[i] = env[--nenv]; return; }
+    b_cpy(s, name, n); b_cat(s, "=", n); b_cat(s, v, n);
+    env[i] = s;
+}
+static void env_hex(const char *name, u64 v) { char b[20] = "0x"; b_hex(b + 2, v, 16); env_set(name, b); }
+
+/* NAME_load, NAME_name and NAME_type say what to load with the kernel */
+struct bmod { char name[64], path[128], type[40]; int load; };
+#define B_MAXMOD 64
+static struct bmod mods[B_MAXMOD];
+static int nmods;
+
+static struct bmod *mod_get(const char *s, size_t n)
+{
+    int i;
+    if (n >= sizeof mods[0].name) return 0;
+    for (i = 0; i < nmods; i++) if (b_len(mods[i].name) == n && b_pre(s, mods[i].name)) return &mods[i];
+    if (nmods == B_MAXMOD) return 0;
+    b_cpy(mods[nmods].name, s, n + 1);
+    return &mods[nmods++];
+}
+
+static int mod_line(const char *name, const char *v)
+{
+    static const char *const end[] = { "_load", "_name", "_type", "_flags", "_before", "_after", "_error" };
+    struct bmod *m;
+    int i;
+    for (i = 0; i < 7; i++) if (b_end(name, end[i])) break;
+    if (i == 7) return 0;
+    if (i > 2 || !(m = mod_get(name, b_len(name) - 5))) return 1;
+    if (i == 0) m->load = b_yes(v); else b_cpy(i == 1 ? m->path : m->type, v, i == 1 ? sizeof m->path : sizeof m->type);
+    return 1;
+}
+
+/* name="value" lines, # to the end of the line */
+static void conf_parse(char *t)
+{
+    char *l, *e, *v, *q;
+    for (l = t; l && *l; l = e) {
+        for (e = l; *e && *e != '\n'; e++) {}
+        if (*e) *e++ = 0;
+        while (*l == ' ' || *l == '\t') l++;
+        if (!*l || *l == '#') continue;
+        for (v = l; *v && *v != '=' && *v != ' ' && *v != '#'; v++) {}
+        if (*v != '=') continue;
+        *v++ = 0;
+        if (*v == '"') { for (q = ++v; *q && *q != '"'; q++) {} } else for (q = v; *q && *q != ' ' && *q != '\t' && *q != '#' && *q != '\r'; q++) {}
+        *q = 0;
+        if (b_eq(l, "exec") || b_eq(l, "loader_conf_files") || b_eq(l, "loader_conf_dirs")) continue;
+        if (!mod_line(l, v)) env_set(l, v);
+    }
+}
+
+static struct bfs root;
+
+static void conf_file(const char *path)
+{
+    u64 n;
+    char *t = (char *)fs_slurp(&root, path, &n);
+    if (!t) return;
+    conf_parse(t);
+    bfree(t, n + 1);
+}
+
+struct names { char *v[64]; int n; const char *dir, *end; };
+static int names_fn(void *a, const char *name, int len, u64 ino)
+{
+    struct names *l = a;
+    char b[128];
+    int i;
+    (void)ino;
+    if (len > 100 || l->n == 64) return 0;
+    memcpy(b, name, len); b[len] = 0;
+    if (l->end && !b_end(b, l->end)) return 0;
+    for (i = l->n++; i > 0; i--) {
+        const char *x = l->v[i - 1], *y = b;
+        while (*x && *x == *y) x++, y++;
+        if ((u8)*x <= (u8)*y) break;
+        l->v[i] = l->v[i - 1];
+    }
+    l->v[i] = b_dup(b);
+    return 0;
+}
+static void names(struct names *l, const char *dir, const char *end)
+{
+    struct node n;
+    memset(l, 0, sizeof *l);
+    l->end = end;
+    if (!fs_walk(&root, dir, &n)) fs_dir(&root, &n, names_fn, l);
+}
+
+static struct { char v[16][64]; int n, sel; } kernels;
+
+static void path3(char *d, size_t n, const char *a, const char *b, const char *c) { b_cpy(d, a, n); b_cat(d, b, n); b_cat(d, c, n); }
+
+static void read_conf(void)
+{
+    struct names l;
+    struct node n;
+    char p[256];
+    const char *k;
+    int i;
+    nenv = nmods = 0;
+    conf_file("/boot/device.hints");
+    conf_file("/boot/defaults/loader.conf");
+    conf_file("/boot/loader.conf");
+    names(&l, "/boot/loader.conf.d", ".conf");
+    for (i = 0; i < l.n; i++) { path3(p, sizeof p, "/boot/loader.conf.d/", l.v[i], ""); conf_file(p); }
+    conf_file("/boot/loader.conf.local");
+    /* every directory in /boot with a kernel in it, the one loader.conf names first */
+    kernels.n = kernels.sel = 0;
+    if ((k = env_get("kernel"))) { path3(p, sizeof p, "/boot/", k, "/kernel"); if (!fs_walk(&root, p, &n)) b_cpy(kernels.v[kernels.n++], k, 64); }
+    names(&l, "/boot", 0);
+    for (i = 0; i < l.n && kernels.n < 16; i++) {
+        path3(p, sizeof p, "/boot/", l.v[i], "/kernel");
+        if ((!kernels.n || !b_eq(kernels.v[0], l.v[i])) && !fs_walk(&root, p, &n) && (n.mode & N_FMT) == N_REG) b_cpy(kernels.v[kernels.n++], l.v[i], 64);
+    }
+}
+
+/* ---- Noel in memory ----
+ *
+ * the kernel is linked for 2 MB and may sit at any 2 MB of memory; X is an address as if it were at 2 MB, at(X) where
+ * that really is. after it come the modules, the environment and the list of it all, md, as FreeBSD's loader makes it */
+
+#define X0 0x200000ull
+static u8 *stage;           /* where X0 is */
+static u64 stage_n, xend;
+
+static u8 *at(u64 x) { return stage + (x - X0); }
+static u64 up(u64 v, u64 a) { return a > 1 ? (v + a - 1) & ~(a - 1) : v; }
+
+struct bfile { char name[128]; const char *type; u8 *b; u64 n, x, size; u8 md[4096], *shdr; u32 mdn, shdrn; };
+#define B_MAXFILE 65
+static struct bfile *files;
+static int nfiles;
+
+static void md_put(u8 **p, u32 type, const void *v, u32 n, u8 *base)
+{
+    memcpy(*p, &type, 4); memcpy(*p + 4, &n, 4); memcpy(*p + 8, v, n);
+    *p = base + up((u64)(*p + 8 - base) + n, 8);
+}
+static void md_add(struct bfile *f, u32 type, const void *v, u32 n)
+{
+    u8 *p = f->md + f->mdn;
+    if (f->mdn + n + 16 > sizeof f->md) return;
+    md_put(&p, 0x8000 | type, v, n, f->md);
+    f->mdn = p - f->md;
+}
+
+static struct bfile *file_add(const char *path, const char *type)
+{
+    struct bfile *f;
+    if (nfiles == B_MAXFILE) return 0;
+    f = &files[nfiles];
+    memset(f, 0, sizeof *f);
+    if (!(f->b = fs_slurp(&root, path, &f->n))) return 0;
+    b_cpy(f->name, path, sizeof f->name);
+    f->type = type;
+    nfiles++;
+    return f;
+}
+
+#define PH(f, i) ((f)->b + g64((f)->b + 32) + 56 * (i))
+#define SH(f, i) ((f)->b + g64((f)->b + 40) + 64 * (i))
+
+static int elf_ok(struct bfile *f, int type)
+{
+    u8 *h = f->b;
+    return f->n > 64 && g32(h) == 0x464c457f && h[4] == 2 && h[5] == 1 && g16(h + 16) == type && g16(h + 18) == 62 && g16(h + 54) == (type == 2 ? 56 : 0) &&
+        g16(h + 58) == 64 && g64(h + 40) <= f->n && (u64)g16(h + 60) * 64 <= f->n - g64(h + 40) &&
+        g64(h + 32) <= f->n && (u64)g16(h + 56) * g16(h + 54) <= f->n - g64(h + 32);
+}
+
+/* the most room a file can take */
+static u64 file_room(struct bfile *f)
+{
+    u64 n = f->n + 65536, x;
+    int i;
+    if (f == files) {
+        for (x = 0, i = 0; i < g16(f->b + 56); i++) if (g32(PH(f, i)) == 1 && g64(PH(f, i) + 24) + g64(PH(f, i) + 40) > x) x = g64(PH(f, i) + 24) + g64(PH(f, i) + 40);
+        return x + n;
+    }
+    if (g32(f->b) == 0x464c457f) for (i = 0; i < g16(f->b + 60); i++) if (g32(SH(f, i) + 4) == 8) n += g64(SH(f, i) + 32) + 4096;
+    return n + 16 * 4096;
+}
+
+static int put_kernel(struct bfile *f)
+{
+    u8 *h = f->b;
+    u64 x = 0, sym, v;
+    int i, k, st = -1;
+    for (i = 0; i < g16(h + 56); i++) {
+        u8 *p = PH(f, i);
+        u64 off = g64(p + 8), pa = g64(p + 24), fsz = g64(p + 32), msz = g64(p + 40);
+        if (g32(p) == 2) { v = g64(p + 16); md_add(f, 5, &v, 8); }      /* _DYNAMIC */
+        if (g32(p) != 1) continue;
+        if (pa < X0 || fsz > msz || off > f->n || fsz > f->n - off || pa - X0 + msz > stage_n) return -1;
+        memcpy(at(pa), h + off, fsz);
+        memset(at(pa) + fsz, 0, msz - fsz);
+        if (pa + msz > x) x = pa + msz;
+    }
+    if (!x) return -1;
+    f->x = X0;
+    x = up(x, 8);
+    for (i = 0; i < g16(h + 60); i++) if (g32(SH(f, i) + 4) == 2) st = i;
+    if (st >= 0) {
+        sym = x;
+        for (i = st, k = 0; k < 2; k++, i = g32(SH(f, st) + 40)) {
+            u64 off, n;
+            if (i >= g16(h + 60)) return -1;
+            off = g64(SH(f, i) + 24); n = g64(SH(f, i) + 32);
+            if (off > f->n || n > f->n - off) return -1;
+            memcpy(at(x), &n, 8); x += 8;
+            memcpy(at(x), h + off, n); x = up(x + n, 8);
+        }
+        md_add(f, 3, &sym, 8); md_add(f, 4, &x, 8);
+    }
+    md_add(f, 2, h, 64);
+    f->size = x - f->x;
+    xend = x;
+    return 0;
+}
+
+/* a .ko: its sections one after the other, and the header table with where they went */
+static int put_module(struct bfile *f)
+{
+    u8 *h = f->b, *s;
+    int n = g16(h + 60), i, st = -1, ss;
+    u64 x = xend = up(xend, 4096), v;
+#define PLACE(i) (x = up(x, g64(SH(f, i) + 48)), v = x, memcpy(s + 64 * (i) + 16, &v, 8), x += g64(SH(f, i) + 32))
+    f->shdrn = 64 * n;
+    if (!(s = f->shdr = balloc(f->shdrn))) return -1;
+    memcpy(s, SH(f, 0), f->shdrn);
+    for (i = 0; i < n; i++) memset(s + 64 * i + 16, 0, 8);
+    for (i = 0; i < n; i++) {
+        u32 t = g32(SH(f, i) + 4);
+        if (g64(SH(f, i) + 32) && (t == 1 || t == 8 || t == 14 || t == 15 || t == 0x70000001) && g64(SH(f, i) + 8) & 2) PLACE(i);
+        if (t == 2) st = i;
+    }
+    ss = st < 0 ? n : (int)g32(SH(f, st) + 40);
+    if (ss >= n || g16(h + 62) >= n) return -1;
+    PLACE(st); PLACE(ss); PLACE(g16(h + 62));
+    for (i = 0; i < n; i++) {
+        u32 t = g32(SH(f, i) + 4), to = g32(SH(f, i) + 44);
+        if ((t == 4 || t == 9) && to < (u32)n && g64(SH(f, to) + 8) & 2) PLACE(i);
+    }
+    if (x - X0 > stage_n) return -1;
+    memset(at(xend), 0, x - xend);
+    for (i = 0; i < n; i++) {
+        u64 off = g64(SH(f, i) + 24), len = g64(SH(f, i) + 32);
+        if (!g64(s + 64 * i + 16) || g32(SH(f, i) + 4) == 8) continue;
+        if (off > f->n || len > f->n - off) return -1;
+        memcpy(at(g64(s + 64 * i + 16)), h + off, len);
+    }
+    f->x = xend; f->size = x - xend;
+    md_add(f, 2, h, 64);
+    xend = x;
+    return 0;
+}
+
+static u64 stage_alloc(u64 n);      /* 2 MB aligned, below 4 GB; how much it got */
+static int machine_md(struct bfile *k);     /* the screen, the memory map; after this the firmware is gone */
+static u8 *machine_big(u8 *q, u8 *base);  /* what is too big for md: the memory map */
+static void enter(u64 entry, u64 modulep, u64 kernend) __attribute__((noreturn));
+
+/* the modules of loader.conf, each tried where the kernel is and in /boot/modules */
+static void load_modules(const char *kdir)
+{
+    char p[256];
+    int i;
+    for (i = 0; i < nmods; i++) {
+        struct bmod *m = &mods[i];
+        const char *n = m->path[0] ? m->path : m->name;
+        struct bfile *f = 0;
+        if (!m->load) continue;
+        if (m->type[0]) { if (n[0] == '/') f = file_add(n, m->type); }      /* not a module: microcode and the like */
+        else {
+            const char *ko = b_end(n, ".ko") ? "" : ".ko";
+            if (n[0] == '/') { path3(p, sizeof p, n, ko, ""); f = file_add(p, "elf obj module"); }
+            if (!f) { path3(p, sizeof p, kdir, "/", n); b_cat(p, ko, sizeof p); f = file_add(p, "elf obj module"); }
+            if (!f) { path3(p, sizeof p, "/boot/modules/", n, ko); f = file_add(p, "elf obj module"); }
+            if (f && !elf_ok(f, 1)) { nfiles--; f = 0; }
+            if (!f) { put("mag-boot: no module "); put(n); put("\n"); }
+        }
+        if (f) { put("  "); put(f->name); put("\n"); }
+    }
+}
+
+static u32 howto(void)
+{
+    static const struct { const char *n; u32 f; } t[] = { { "boot_askname", 1 }, { "boot_single", 2 }, { "boot_dfltroot", 0x20 }, { "boot_ddb", 0x40 },
+        { "boot_verbose", 0x800 }, { "boot_serial", 0x1000 }, { "boot_cdrom", 0x2000 }, { "boot_gdb", 0x8000 }, { "boot_mute", 0x10000 },
+        { "boot_pause", 0x100000 }, { "boot_multicons", 0x20000000 } };
+    const char *c = env_get("console"), *v;
+    u32 r = 0;
+    size_t i;
+    for (i = 0; i < sizeof t / sizeof *t; i++) if ((v = env_get(t[i].n)) && b_low(*v) != 'n' && *v != '0') r |= t[i].f;
+    if (c && b_eq(c, "comconsole")) r |= 0x1000;
+    if (c && b_eq(c, "nullconsole")) r |= 0x10000;
+    return r;
+}
+
+/* what / is, when loader.conf does not say: fstab's line, or where we are */
+static void root_from(void)
+{
+    char *t, *l, v[300];
+    u64 n;
+    int i;
+    if (env_get("vfs.root.mountfrom")) return;
+    if (root.kind != F_ZFS && (t = (char *)fs_slurp(&root, "/etc/fstab", &n))) {
+        for (l = t; *l; ) {
+            char *w[4];
+            for (i = 0; i < 4 && *l && *l != '\n'; i++) {
+                while (*l == ' ' || *l == '\t') l++;
+                for (w[i] = l; *l && *l != ' ' && *l != '\t' && *l != '\n'; l++) {}
+                if (*l && *l != '\n') *l++ = 0;
+            }
+            if (i == 4 && w[0][0] != '#' && b_eq(w[1], "/")) {
+                if (*l == '\n') *l++ = 0;
+                path3(v, sizeof v, w[2], ":", w[0]);
+                env_set("vfs.root.mountfrom", v); env_set("vfs.root.mountfrom.options", w[3]);
+                return;
+            }
+            while (*l && *l != '\n') l++;
+            if (*l) l++;
+        }
+    }
+    if (root.kind == F_ZFS) env_set("vfs.root.mountfrom", root.mountfrom);
+    else if (root.label[0]) {
+        path3(v, sizeof v, root.kind == F_UFS ? "ufs:/dev/ufs/" : "ext2fs:/dev/ext2fs/", root.label, "");
+        env_set("vfs.root.mountfrom", v);
+    }
+}
+
+static void safe_graphics(void)     /* the gpu service reads the variable; these keep loader.conf's drivers out too */
+{
+    int i;
+    if (!b_yes(env_get("chamesle.safe_graphics"))) return;
+    for (i = 0; i < nmods; i++) if (b_eq(mods[i].name, "i915kms") || b_eq(mods[i].name, "amdgpu") || b_eq(mods[i].name, "radeonkms") || b_eq(mods[i].name, "drm")) mods[i].load = 0;
+}
+
+/* comes back only when it could not */
+static void start(void)
+{
+    char dir[128], p[256];
+    u64 need = 0, entry, envx, mdx, kend;
+    u32 h, i;
+    u8 *q, *base;
+    struct bfile *k;
+    int hole;
+    if (!kernels.n) { put("mag-boot: there is no kernel in /boot\n"); return; }
+    path3(dir, sizeof dir, "/boot/", kernels.v[kernels.sel], "");
+    path3(p, sizeof p, dir, "/kernel", "");
+    if (!files && !(files = balloc(sizeof *files * B_MAXFILE))) { put("mag-boot: out of memory\n"); return; }
+    for (i = 0; i < (u32)nfiles; i++) bfree(files[i].b, files[i].n + 1);
+    nfiles = 0;
+    root_from();
+    safe_graphics();
+    put("Noel, "); put(p); put("\n");
+    if (!(k = file_add(p, "elf kernel")) || !elf_ok(k, 2)) { put("mag-boot: can't load kernel "); put(p); put("\n"); return; }
+    load_modules(dir);
+    env_set("kernelname", p);
+    env_set("kernel_path", p);
+    path3(p, sizeof p, dir, ";", env_get("module_path") ? env_get("module_path") : "/boot/modules");
+    if (!env_get("module_path") || !b_pre(env_get("module_path"), dir)) env_set("module_path", p);
+    for (i = 0; i < (u32)nfiles; i++) need += file_room(&files[i]);
+    need += 4 << 20;            /* the environment and the list */
+    /* the kernel makes its first page tables right after what it is given */
+    if (!(stage_n = stage_alloc(need + (24 << 20)))) { put("mag-boot: not enough memory below 4 GB\n"); return; }
+    if (put_kernel(k)) { put("mag-boot: the kernel is damaged\n"); return; }
+    for (i = 1; i < (u32)nfiles; i++) {
+        struct bfile *f = &files[i];
+        if (f->type[0] == 'e' && b_eq(f->type, "elf obj module")) { if (put_module(f)) { put("mag-boot: damaged: "); put(f->name); put("\n"); return; } }
+        else { f->x = up(xend, 4096); f->size = f->n; memcpy(at(f->x), f->b, f->n); xend = f->x + f->n; }
+    }
+    entry = g64(k->b + 24);
+    envx = up(xend, 4096);
+    for (q = at(envx), i = 0; i < (u32)nenv; i++) { size_t n = b_len(env[i]) + 1; memcpy(q, env[i], n); q += n; }
+    *q++ = 0;
+    mdx = up(envx + (u64)(q - at(envx)), 4096);
+    h = howto();
+    md_add(k, 7, &h, 4); md_add(k, 6, &envx, 8);
+    hole = k->mdn + 8;
+    kend = 0; md_add(k, 8, &kend, 8);
+    md_add(k, 0x1006, &mdx, 8);
+    base = q = at(mdx);
+    for (i = 0; i < (u32)nfiles; i++) {
+        struct bfile *f = &files[i];
+        md_put(&q, 1, f->name, b_len(f->name) + 1, base);
+        md_put(&q, 2, f->type, b_len(f->type) + 1, base);
+        md_put(&q, 3, &f->x, 8, base);
+        md_put(&q, 4, &f->size, 8, base);
+        if (i == 0) {       /* the memory map is the last thing the firmware is asked */
+            u8 *m;
+            if (machine_md(k)) { put("mag-boot: the firmware would not let go\n"); return; }
+            m = q;
+            memcpy(q, k->md, k->mdn); q += k->mdn;
+            hole += m - base;
+            q = machine_big(q, base);
+        } else {
+            memcpy(q, f->md, f->mdn); q += f->mdn;
+            if (f->shdr) md_put(&q, 0x8000 | 9, f->shdr, f->shdrn, base);
+        }
+    }
+    memset(q, 0, 8); q += 8;
+    kend = up(mdx + (u64)(q - base), 4096);
+    memcpy(base + hole, &kend, 8);
+    enter(entry, mdx, kend);
+}
+
+/* ---- the menu ---- */
+
+struct bentry { char title[80], path[256], opts[256]; };
+#define B_MAX 8
+static struct bentry ent[B_MAX];
+static int nent;
+static void chain(struct bentry *e);
+static void machine_env(void);          /* acpi.rsdp, smbios */
+static void reboot(int off);
+static void logo(void);
+static struct part *root_part;
+
+static int readline(const char *prompt, char *s, size_t cap)
+{
+    size_t n = b_len(s);
+    char c[2] = { 0, 0 };
+    int k;
+    put(prompt); put(s);
+    for (;;) {
+        k = getkey(-1);
+        if (k == 27) { put("\n"); return 0; }
+        if (k == '\r' || k == '\n') { put("\n"); return 1; }
+        if (k == 8 || k == 127) { if (n) { s[--n] = 0; put("\b \b"); } continue; }
+        if (k >= ' ' && k < 127 && n + 1 < cap) { s[n++] = c[0] = (char)k; s[n] = 0; put(c); }
+    }
+}
+
+static int ls_fn(void *a, const char *name, int len, u64 ino)
+{
+    char b[84];
+    int *n = a;
+    (void)ino;
+    if (len > 80) len = 80;
+    memcpy(b, name, len); b[len] = 0;
+    put(b); put("\n");
+    if (++*n % 22 == 0) { put("-- more, q stops --"); if (getkey(-1) == 'q') { put("\n"); return 1; } put("\r                   \r"); }
+    return 0;
+}
+
+static void prompt(void)
+{
+    static char line[256];
+    char *a, *v;
+    struct node n;
+    int i, k;
+    put("\nset NAME=VALUE, unset NAME, show, ls DIR, cat FILE, lsdev, boot [KERNEL], menu, reboot, poweroff\n");
+    for (;;) {
+        line[0] = 0;
+        if (!readline("mag-boot> ", line, sizeof line)) continue;
+        for (a = line; *a && *a != ' '; a++) {}
+        if (*a) *a++ = 0;
+        while (*a == ' ') a++;
+        if (b_eq(line, "set") || b_eq(line, "unset")) {
+            for (v = a; *v && *v != '='; v++) {}
+            if (!*a) { put("which?\n"); continue; }
+            if (line[0] == 'u') { env_unset(a); continue; }
+            if (*v) *v++ = 0;
+            if (*v == '"') { v++; k = b_len(v); if (k && v[k - 1] == '"') v[k - 1] = 0; }
+            if (!mod_line(a, v)) env_set(a, v);
+        } else if (b_eq(line, "show")) {
+            for (i = k = 0; i < nenv; i++) if (!*a || b_pre(env[i], a)) if (ls_fn(&k, env[i], b_len(env[i]), 0)) break;
+        } else if (b_eq(line, "ls")) {
+            if (fs_walk(&root, *a ? a : "/", &n)) { put(a); put(": not there\n"); continue; }
+            k = 0; fs_dir(&root, &n, ls_fn, &k);
+        } else if (b_eq(line, "cat")) {
+            u64 len;
+            char *t = (char *)fs_slurp(&root, a, &len);
+            if (!t) { put(a); put(": not there\n"); continue; }
+            put(t); bfree(t, len + 1);
+        } else if (b_eq(line, "lsdev")) {
+            for (i = 0; i < ndisks; i++) { put("disk"); put(b_dec(i)); put("  "); put(b_dec((u32)(disks[i].n >> (30 - disks[i].shift)))); put(" GB"); put(root_part && root_part->d == &disks[i] ? "  Chamesle is here, partition " : "\n"); if (root_part && root_part->d == &disks[i]) { put(b_dec(root_part->num)); put("\n"); } }
+        } else if (b_eq(line, "boot")) {
+            for (i = 0; *a && i < kernels.n; i++) if (b_eq(kernels.v[i], a)) { kernels.sel = i; break; }
+            if (*a && i == kernels.n) { put(a); put(": no such kernel\n"); continue; }
+            start();
+        } else if (b_eq(line, "menu") || b_eq(line, "exit")) return;
+        else if (b_eq(line, "reboot")) reboot(0);
+        else if (b_eq(line, "poweroff")) reboot(1);
+        else if (*line) { put(line); put(": no such command\n"); }
+    }
+}
+
+static void flip(const char *name) { if (b_yes(env_get(name))) env_unset(name); else env_set(name, "YES"); }
+
+static void line(int sel, int me, const char *key, const char *s, const char *t)
+{
+    color(sel == me);
+    put("   "); put(key); put("  "); put(s); put(t); put(" ");
+    color(0);
+    put("\n");
+}
+
+static void menu(void)
+{
+    const char *d = env_get("autoboot_delay"), *t;
+    long left = d ? (b_low(*d) == 'n' ? -1 : b_num(d) * 1000L) : 5000;
+    int sel = 0, i, k, all;
+    if (left == 0 && getkey(300) != 0) left = -1;
+    if (left == 0) start();
+    for (;;) {
+        cls();
+        t = env_get("loader_menu_title");
+        put("\n   "); put(t ? t : "Chamesle"); put("\n\n");
+        line(sel, 0, "1", "Start", "");
+        line(sel, 1, "2", "Start in single user mode", "");
+        line(sel, 2, "3", "mag-boot prompt", "");
+        line(sel, 3, "4", "Restart", "");
+        put("\n");
+        line(sel, 4, "5", "Kernel: ", kernels.n ? kernels.v[kernels.sel] : "none");
+        line(sel, 5, "6", "Safe graphics: ", b_yes(env_get("chamesle.safe_graphics")) ? "on" : "off");
+        line(sel, 6, "7", "Verbose: ", b_yes(env_get("boot_verbose")) ? "on" : "off");
+        all = 7 + nent;
+        if (nent) put("\n");
+        for (i = 0; i < nent; i++) line(sel, 7 + i, i < 2 ? (i ? "9" : "8") : " ", ent[i].title, "");
+        put("\n");
+        if (left > 0) { put("   Starting in "); put(b_dec((u32)((left + 999) / 1000))); put(" seconds, any key stops that\n"); }
+        logo();
+        k = getkey(left > 0 ? (left > 1000 ? 1000 : left) : -1);
+        if (!k) { if ((left -= 1000) <= 0) { left = -1; put("\n"); start(); getkey(-1); } continue; }
+        left = -1;
+        if (k == K_UP) { sel = sel ? sel - 1 : all - 1; continue; }
+        if (k == K_DOWN) { sel = sel + 1 < all ? sel + 1 : 0; continue; }
+        i = k == '\r' || k == '\n' ? sel : k >= '1' && k < '1' + all && k <= '9' ? k - '1' : -1;
+        if (k == 27) i = 2;
+        if (i < 0) continue;
+        sel = i;
+        if (i > 1 && i != 2 && i < 4) reboot(0);
+        if (i == 4) { if (kernels.n) kernels.sel = (kernels.sel + 1) % kernels.n; continue; }
+        if (i == 5) { flip("chamesle.safe_graphics"); continue; }
+        if (i == 6) { flip("boot_verbose"); continue; }
+        put("\n");
+        if (i == 2) { prompt(); continue; }
+        if (i >= 7) chain(&ent[i - 7]);
+        else {
+            if (i == 1) env_set("boot_single", "YES");
+            start();
+            env_unset("boot_single");
+        }
+        put("press a key\n");
+        getkey(-1);
+    }
+}
+
+/* the first partition with Chamesle's kernel on it, the disk we came from first */
+static int find_root(void)
+{
+    static struct part p, best;
+    struct node n;
+    int pass, d, i;
+    u8 *h = balloc(4096), *t;
+    for (pass = 0; h && pass < 2; pass++)
+        for (d = 0; d < ndisks; d++) {
+            struct part whole = { &disks[d], 0, disks[d].n << disks[d].shift, 0 };
+            u32 ss = 1u << disks[d].shift, esz, cnt;
+            u64 at;
+            if (disks[d].first != !pass) continue;
+            if (dread(&whole, ss, ss < 4096 ? 512 : 4096, h) || g64(h) != 0x5452415020494645ull) continue;
+            esz = g32(h + 84); cnt = g32(h + 80); at = g64(h + 72);
+            if (esz < 128 || esz > 4096 || cnt > 256 || !(t = balloc((u64)esz * cnt))) continue;
+            if (!dread(&whole, at << disks[d].shift, (u64)esz * cnt, t))
+                for (i = 0; i < (int)cnt; i++) {
+                    u8 *e = t + esz * i;
+                    u32 ty = g32(e);
+                    /* freebsd-ufs, freebsd-zfs, Linux data, Linux x86-64 root */
+                    if (ty != 0x516e7cb6 && ty != 0x516e7cba && ty != 0x0fc63daf && ty != 0x4f68bce3) continue;
+                    p.d = &disks[d]; p.at = g64(e + 32) << disks[d].shift; p.len = ((g64(e + 40) - g64(e + 32)) + 1) << disks[d].shift; p.num = i + 1;
+                    if (fs_mount(&root, &p) || (fs_walk(&root, "/boot/noel/kernel", &n) && fs_walk(&root, "/boot/loader.conf", &n))) continue;
+                    best = p; root_part = &best;
+                    return 0;
+                }
+            bfree(t, (u64)esz * cnt);
+        }
+    return -1;
+}
+
+static void run(void)
+{
+    if (find_root()) { put("mag-boot: no disk here has Chamesle on it\n"); if (!nent) { put("press a key to restart\n"); getkey(-1); reboot(0); } }
+    else { read_conf(); machine_env(); }
+    menu();
+}
+
+#ifndef MAG_BOOTTEST
+/* ---- what the kernel is told about the machine ---- */
+
+static void smbios_str(const u8 *s, int at, const char *name)
+{
+    const char *p = (const char *)s + s[1];
+    int k = at < s[1] ? s[at] : 0;
+    if (!k) return;
+    while (--k && *p) p += b_len(p) + 1;
+    if (*p) env_set(name, p);
+}
+
+static void smbios(const u8 *t, u32 len, int ver)
+{
+    static const struct { u8 type, at; const char *name; } s[] = {
+        { 0, 4, "smbios.bios.vendor" }, { 0, 5, "smbios.bios.version" }, { 0, 8, "smbios.bios.reldate" },
+        { 1, 4, "smbios.system.maker" }, { 1, 5, "smbios.system.product" }, { 1, 6, "smbios.system.version" }, { 1, 7, "smbios.system.serial" },
+        { 1, 0x19, "smbios.system.sku" }, { 1, 0x1a, "smbios.system.family" },
+        { 2, 4, "smbios.planar.maker" }, { 2, 5, "smbios.planar.product" }, { 2, 6, "smbios.planar.version" }, { 2, 7, "smbios.planar.serial" },
+        { 3, 4, "smbios.chassis.maker" }, { 3, 6, "smbios.chassis.version" }, { 3, 7, "smbios.chassis.serial" } };
+    const u8 *p = t, *e = t + len;
+    size_t i;
+    u32 seen = 0;
+    while (p + 4 <= e && p[1] >= 4) {
+        const u8 *q;
+        if (p[0] < 4 && !(seen >> p[0] & 1)) {
+            seen |= 1 << p[0];
+            for (i = 0; i < sizeof s / sizeof *s; i++) if (s[i].type == p[0]) smbios_str(p, s[i].at, s[i].name);
+            if (p[0] == 1 && p[1] >= 0x18) {
+                char b[40], *o = b;
+                const u8 *u = p + 8;
+                static const char w[] = { 3, 2, 1, 0, -1, 5, 4, -1, 7, 6, -1, 8, 9, -1, 10, 11, 12, 13, 14, 15 };
+                for (i = 0; i < sizeof w; i++) if (w[i] < 0) *o++ = '-'; else { b_hex(o, u[(int)w[i]], 2); o += 2; }
+                *o = 0;
+                env_set("smbios.system.uuid", b);
+            }
+        }
+        if (p[0] == 127) break;
+        for (q = p + p[1]; q + 1 < e && (q[0] || q[1]); q++) {}
+        p = q + 2;
+    }
+    { char b[16]; path3(b, sizeof b, b_dec(ver >> 8), ".", b_dec(ver & 255)); env_set("smbios.version", b); }
+}
+
+static void acpi(const u8 *r)
+{
+    char b[8];
+    env_hex("acpi.rsdp", (size_t)r);
+    env_set("acpi.revision", b_dec(r[15] ? r[15] : 1));
+    memcpy(b, r + 9, 6); b[6] = 0;
+    env_set("acpi.oem", b);
+    env_hex("acpi.rsdt", g32(r + 16));
+    if (r[15] >= 2) { env_hex("acpi.xsdt", g64(r + 24)); env_set("acpi.xsdt_length", b_dec(g32(r + 20))); }
+}
+
+/* the kernel's first page tables, in nine pages of pt: 4 GB as they are, and the last 2 GB on the kernel. gives a small
+ * stack in the tenth, whose first half has room for code */
+static u64 *tables(u64 *t)
+{
+    u64 *p3l = t + 512, *p3u = t + 1024, *p2 = t + 1536, *p2u = t + 1536 + 2048;
+    int i;
+    t[0] = (size_t)p3l | 3; t[511] = (size_t)p3u | 3;
+    for (i = 0; i < 4; i++) p3l[i] = (size_t)(p2 + 512 * i) | 3;
+    for (i = 0; i < 2048; i++) p2[i] = (u64)i << 21 | 0x83;
+    p3u[510] = (size_t)p2u | 3; p3u[511] = (size_t)(p2u + 512) | 3;
+    p2u[0] = 0x83;
+    for (i = 1; i < 1024; i++) p2u[i] = ((u64)(size_t)stage + ((u64)(i - 1) << 21)) | 0x83;
+    return t + 9 * 512 + 256;
+}
+
+#endif
+
 #ifdef MAG_EFI
-#include "efi.h"
-
-#define B_MAX 16
-#define B_LINE 256
-
-struct bentry { char title[80], path[B_LINE], opts[B_LINE]; int kernel; };
+/* ---- UEFI ---- */
 
 static EFI_SYSTEM_TABLE *ST;
 static EFI_BOOT_SERVICES *BS;
-static EFI_HANDLE self;
-static EFI_FILE *vol;
-static struct bentry ent[B_MAX];
-static int nent, bdefault, btimeout = 5;
+static EFI_HANDLE self, espdev;
 
-/* clang calls these for struct copies and clears */
-void *memset(void *d, int c, UINTN n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
-void *memcpy(void *d, const void *s, UINTN n) { unsigned char *p = d; const unsigned char *q = s; while (n--) *p++ = *q++; return d; }
-
-static UINTN b_len(const char *s) { UINTN n = 0; while (s[n]) n++; return n; }
-static int b_eq(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
-static int b_pre(const char *s, const char *p) { while (*p && *s == *p) s++, p++; return !*p; }
-static void b_cpy(char *d, const char *s, UINTN n) { while (n > 1 && *s) *d++ = *s++, n--; *d = 0; }
-static int b_num(const char *s) { int n = 0; while (*s >= '0' && *s <= '9') n = n * 10 + *s++ - '0'; return n; }
-
-/* ASCII to the console's UTF-16, \n as \r\n */
 static void put(const char *s)
 {
     CHAR16 buf[130];
     int n = 0;
-
     for (; *s; s++) {
         if (*s == '\n') buf[n++] = '\r';
-        buf[n++] = (unsigned char)*s;
+        buf[n++] = (u8)*s;
         if (n >= 120 || !s[1]) { buf[n] = 0; ST->ConOut->OutputString(ST->ConOut, buf); n = 0; }
     }
 }
+static void cls(void) { ST->ConOut->SetAttribute(ST->ConOut, EFI_LIGHTGRAY); ST->ConOut->ClearScreen(ST->ConOut); }
+static void color(int sel) { ST->ConOut->SetAttribute(ST->ConOut, sel ? EFI_WHITE | EFI_BG_BLUE : EFI_LIGHTGRAY); }
 
-static void putnum(int v)
-{
-    char b[12], *p = b + 11;
-
-    *p = 0;
-    do *--p = '0' + v % 10; while (v /= 10);
-    put(p);
-}
-
-/* a key, or a zero one after ms milliseconds; ms < 0 waits for ever */
-static EFI_INPUT_KEY getkey(long ms)
+static int getkey(long ms)
 {
     EFI_INPUT_KEY k;
-
     for (;;) {
-        if (ST->ConIn->ReadKeyStroke(ST->ConIn, &k) == EFI_SUCCESS) return k;
-        if (ms == 0) { k.ScanCode = k.UnicodeChar = 0; return k; }
+        if (ST->ConIn->ReadKeyStroke(ST->ConIn, &k) == EFI_SUCCESS) {
+            if (k.UnicodeChar) return k.UnicodeChar < 128 ? k.UnicodeChar : '?';
+            if (k.ScanCode == SCAN_UP) return K_UP;
+            if (k.ScanCode == SCAN_DOWN) return K_DOWN;
+            if (k.ScanCode == SCAN_ESC) return 27;
+            continue;
+        }
+        if (ms == 0) return 0;
         BS->Stall(10000);
         if (ms > 0) ms = ms > 10 ? ms - 10 : 0;
     }
 }
 
-/* /boot/mag.cfg as UEFI wants it: \boot\mag.cfg */
-static void wpath(const char *p, CHAR16 *w)
+static void reboot(int off) { ST->RuntimeServices->ResetSystem(off ? EFI_RESET_SHUTDOWN : EFI_RESET_COLD, 0, 0, 0); }
+
+/* pages, so that a disk can write to them and big ones do not break a small pool */
+static void *balloc(u64 n)
 {
-    for (; *p; p++) *w++ = *p == '/' ? '\\' : (unsigned char)*p;
-    *w = 0;
+    EFI_PHYSICAL_ADDRESS a = 0xffffffff;
+    void *p;
+    if (n < 4096) {
+        if (BS->AllocatePool(EFI_LOADER_DATA, (UINTN)n, &p) != EFI_SUCCESS) return 0;
+    } else {
+        if (BS->AllocatePages(1, EFI_LOADER_DATA, (UINTN)((n + 4095) >> 12), &a) != EFI_SUCCESS) return 0;
+        p = (void *)(UINTN)a;
+    }
+    memset(p, 0, (size_t)n);
+    return p;
+}
+static void bfree(void *p, u64 n)
+{
+    if (!p) return;
+    if (n < 4096) BS->FreePool(p); else BS->FreePages((UINTN)p, (UINTN)((n + 4095) >> 12));
 }
 
-static EFI_FILE *b_open(const char *path)
+static int disk_io(struct disk *d, u64 lba, u32 n, void *buf)
 {
-    CHAR16 w[B_LINE];
-    EFI_FILE *f;
-
-    wpath(*path ? path : "/", w);
-    return vol->Open(vol, &f, w, EFI_FILE_MODE_READ, 0) == EFI_SUCCESS ? f : 0;
+    EFI_BLOCK_IO *b = d->h;
+    return b->ReadBlocks(b, b->Media->MediaId, lba, (UINTN)n << d->shift, buf) == EFI_SUCCESS ? 0 : -1;
 }
 
-/* the whole file with a NUL after it, or 0 */
-static char *b_slurp(const char *path)
+static UINTN dp_len(EFI_DEVICE_PATH *p)
 {
-    EFI_FILE *f = b_open(path);
-    UINT64 info[64];
-    UINTN n = sizeof info;
-    char *buf;
-
-    if (!f) return 0;
-    if (f->GetInfo(f, &EFI_FILE_INFO_GUID, &n, info) != EFI_SUCCESS ||
-        (n = ((EFI_FILE_INFO *)info)->FileSize,
-        BS->AllocatePool(EFI_LOADER_DATA, n + 1, (void **)&buf)) != EFI_SUCCESS) { f->Close(f); return 0; }
-    if (f->Read(f, &n, buf) != EFI_SUCCESS) n = 0;
-    buf[n] = 0;
-    f->Close(f);
-    return buf;
+    EFI_DEVICE_PATH *n = p;
+    while (n->Type != DP_END) n = (EFI_DEVICE_PATH *)((u8 *)n + (n->Length[0] | n->Length[1] << 8));
+    return (u8 *)n - (u8 *)p;
 }
 
-static void readcfg(void)
+static void find_disks(void)
 {
-    char *t = b_slurp("/boot/mag.cfg"), *l, *e, *q;
+    EFI_HANDLE *h;
+    EFI_BLOCK_IO *b;
+    EFI_DEVICE_PATH *me = 0, *dp;
+    UINTN n, i, l;
+    if (BS->LocateHandleBuffer(2, &EFI_BLOCK_IO_GUID, 0, &n, &h) != EFI_SUCCESS) return;
+    BS->HandleProtocol(espdev, &EFI_DEVICE_PATH_GUID, (void **)&me);
+    for (i = 0; i < n && ndisks < B_MAXDISK; i++) {
+        struct disk *d = &disks[ndisks];
+        if (BS->HandleProtocol(h[i], &EFI_BLOCK_IO_GUID, (void **)&b) != EFI_SUCCESS || !b->Media->MediaPresent || b->Media->LogicalPartition ||
+            b->Media->BlockSize < 512 || b->Media->BlockSize > 4096 || b->Media->BlockSize & (b->Media->BlockSize - 1)) continue;
+        d->h = b;
+        for (d->shift = 9; 1u << d->shift < b->Media->BlockSize; d->shift++) {}
+        d->n = b->Media->LastBlock + 1;
+        d->unit = ndisks;
+        d->first = 0;
+        if (me && BS->HandleProtocol(h[i], &EFI_DEVICE_PATH_GUID, (void **)&dp) == EFI_SUCCESS && (l = dp_len(dp)) <= dp_len(me))
+            d->first = !memcmp(dp, me, l);
+        ndisks++;
+    }
+}
+
+/* the C on the right, as the vector logo has it: three rings cut open, three bars each side of the middle, a quarter turn clockwise */
+static void logo(void)
+{
+    static const short r[3][2] = { { 471, 579 }, { 301, 409 }, { 131, 239 } };
+    static const short ends[3][3] = { { 1607, 1585, 0 }, { 1545, 1523, 0 }, { 1538, 1517, 0 } }, low[3][2] = { { 1396, 1375 }, { 1430, 1409 }, { 1464, 1443 } };
+    EFI_GRAPHICS_OUTPUT *g;
+    u32 w, h, size, x, y, x0, y0, *px;
+    int k;
+    if (BS->LocateProtocol(&EFI_GOP_GUID, 0, (void **)&g) != EFI_SUCCESS || !g->Mode || !g->Mode->Info) return;
+    w = g->Mode->Info->HorizontalResolution; h = g->Mode->Info->VerticalResolution;
+    size = (w < h ? w : h) / 3;
+    if (size < 120 || !(px = balloc((u64)size * size * 4))) return;
+    x0 = w - w / 6 - size; y0 = h / 8;
+    for (y = 0; y < size; y++)
+        for (x = 0; x < size; x++) {
+            int sum[3] = { 0 }, s;
+            for (s = 0; s < 4; s++) {       /* four samples a pixel */
+                int X = 300 + (int)((y * 2 + (s >> 1)) * 1330 / (size * 2)), Y = 300 + (int)(((size - 1 - x) * 2 + (s & 1)) * 1330 / (size * 2));
+                int dx = X - 902, dy = Y - 911, d = dx * dx + dy * dy, ay = dy < 0 ? -dy : dy;
+                for (k = 0; k < 3; k++) {
+                    int in = r[k][0], out = r[k][1];
+                    if (dx <= 0 ? d >= in * in && d <= out * out : 0) sum[k]++;
+                    else if (dx > 0 && ay >= in && ay <= out) {
+                        int t = dy < 0 ? out + dy : ay - in;    /* down from the bar's top */
+                        const short *e = dy < 0 ? ends[k] : low[k];
+                        if (X <= e[0] - (e[0] - e[1]) * t / (out - in)) sum[k]++;
+                    }
+                }
+            }
+            px[y * size + x] = (sum[0] * 255 + sum[2] * 59) / 4 << 16 | (sum[0] * 51 + sum[1] * 191 + sum[2] * 91) / 4 << 8 | (sum[0] * 51 + sum[1] * 99 + sum[2] * 255) / 4;
+        }
+    g->Blt(g, px, 2, 0, 0, x0, y0, size, size, 0);
+    bfree(px, (u64)size * size * 4);
+}
+
+/* ---- other systems: mag.cfg, and starting what it names ---- */
+
+static void wpath(const char *p, CHAR16 *w) { for (; *p; p++) *w++ = *p == '/' ? '\\' : (u8)*p; *w = 0; }
+
+static void read_cfg(void)
+{
+    EFI_SIMPLE_FILE_SYSTEM *fs;
+    EFI_FILE *vol, *f;
+    CHAR16 w[32];
+    static char t[8193];
+    char *l, *e, *q;
     struct bentry *m = 0;
-    UINTN n;
-
-    if (!t) { put("mag-boot: no /boot/mag.cfg\n"); return; }
+    UINTN n = 8192;
+    size_t i;
+    if (BS->HandleProtocol(espdev, &EFI_SIMPLE_FILE_SYSTEM_GUID, (void **)&fs) != EFI_SUCCESS || fs->OpenVolume(fs, &vol) != EFI_SUCCESS) return;
+    wpath("/boot/mag.cfg", w);
+    if (vol->Open(vol, &f, w, EFI_FILE_MODE_READ, 0) != EFI_SUCCESS) return;
+    if (f->Read(f, &n, t) != EFI_SUCCESS) n = 0;
+    t[n] = 0;
+    f->Close(f);
     for (l = t; *l; l = e) {
-        for (e = l; *e && *e != '\n'; e++)
-            ;
+        for (e = l; *e && *e != '\n'; e++) {}
         if (*e) *e++ = 0;
         while (*l == ' ' || *l == '\t') l++;
-        for (n = b_len(l); n && (l[n - 1] == '\r' || l[n - 1] == ' '); n--) l[n - 1] = 0;
-        if (b_pre(l, "set default=")) bdefault = b_num(l + 12);
-        else if (b_pre(l, "set timeout=")) btimeout = b_num(l + 12);
-        else if (b_pre(l, "menuentry ") && nent < B_MAX) {
+        for (i = b_len(l); i && (l[i - 1] == '\r' || l[i - 1] == ' '); i--) l[i - 1] = 0;
+        if (b_pre(l, "menuentry ") && nent < B_MAX) {
             m = &ent[nent++];
-            memset(m, 0, sizeof *m);
-            for (q = l + 10; *q && *q != '"'; q++)
-                ;
+            for (q = l + 10; *q && *q != '"'; q++) {}
             if (*q) q++;
-            for (n = 0; q[n] && q[n] != '"' && n < sizeof m->title - 1; n++) m->title[n] = q[n];
+            for (i = 0; q[i] && q[i] != '"' && i < sizeof m->title - 1; i++) m->title[i] = q[i];
         } else if (m && b_pre(l, "chainload ")) b_cpy(m->path, l + 10, sizeof m->path);
-        else if (m && b_pre(l, "kernel ")) { b_cpy(m->path, l + 7, sizeof m->path); m->kernel = 1; }
         else if (m && b_pre(l, "options ")) b_cpy(m->opts, l + 8, sizeof m->opts);
         else if (*l == '}') m = 0;
     }
-    BS->FreePool(t);
 }
 
-/* LoadImage wants a device path: the boot partition's, then a file node */
-static EFI_DEVICE_PATH *filepath(EFI_HANDLE dev, const char *path)
+static void chain(struct bentry *m)
 {
-    EFI_DEVICE_PATH *dp, *n, *out;
-    UINTN head, flen = (b_len(path) + 1) * 2;
-    UINT8 *p;
-
-    if (BS->HandleProtocol(dev, &EFI_DEVICE_PATH_GUID, (void **)&dp) != EFI_SUCCESS) return 0;
-    for (n = dp; n->Type != DP_END; n = (EFI_DEVICE_PATH *)((UINT8 *)n + (n->Length[0] | n->Length[1] << 8)))
-        ;
-    head = (UINT8 *)n - (UINT8 *)dp;
-    if (BS->AllocatePool(EFI_LOADER_DATA, head + flen + 8, (void **)&out) != EFI_SUCCESS) return 0;
-    p = (UINT8 *)out;
-    memcpy(p, dp, head);
-    p += head;
-    p[0] = DP_MEDIA; p[1] = DP_FILEPATH; p[2] = (UINT8)(4 + flen); p[3] = (UINT8)((4 + flen) >> 8);
-    wpath(path, (CHAR16 *)(p + 4));
-    p += 4 + flen;
-    p[0] = DP_END; p[1] = 0xff; p[2] = 4; p[3] = 0;
-    return out;
-}
-
-static void boot(struct bentry *m)
-{
-    EFI_LOADED_IMAGE *li, *child;
+    EFI_LOADED_IMAGE *child;
     EFI_DEVICE_PATH *dp;
     EFI_HANDLE h;
     CHAR16 *o;
-    UINTN i, n = b_len(m->opts);
-
-    if (m->kernel) { put("mag-boot: loading a kernel by itself is not done yet: chainload loader.efi\n"); return; }
-    BS->HandleProtocol(self, &EFI_LOADED_IMAGE_GUID, (void **)&li);
-    if (!(dp = filepath(li->DeviceHandle, m->path)) || BS->LoadImage(0, self, dp, 0, 0, &h) != EFI_SUCCESS) {
-        put("mag-boot: cannot load "); put(m->path); put("\n");
-        return;
-    }
-    if (n && BS->HandleProtocol(h, &EFI_LOADED_IMAGE_GUID, (void **)&child) == EFI_SUCCESS &&
-        BS->AllocatePool(EFI_LOADER_DATA, (n + 1) * 2, (void **)&o) == EFI_SUCCESS) {
-        for (i = 0; i <= n; i++) o[i] = (unsigned char)m->opts[i];
+    u8 *p, *out;
+    size_t head, flen = (b_len(m->path) + 1) * 2, i, n = b_len(m->opts);
+    if (BS->HandleProtocol(espdev, &EFI_DEVICE_PATH_GUID, (void **)&dp) != EFI_SUCCESS) return;
+    head = dp_len(dp);
+    if (!(out = p = balloc(head + flen + 8))) return;
+    memcpy(p, dp, head); p += head;
+    p[0] = DP_MEDIA; p[1] = DP_FILEPATH; p[2] = (u8)(4 + flen); p[3] = (u8)((4 + flen) >> 8);
+    wpath(m->path, (CHAR16 *)(p + 4)); p += 4 + flen;
+    p[0] = DP_END; p[1] = 0xff; p[2] = 4; p[3] = 0;
+    if (BS->LoadImage(0, self, (EFI_DEVICE_PATH *)out, 0, 0, &h) != EFI_SUCCESS) { put("mag-boot: cannot load "); put(m->path); put("\n"); return; }
+    if (n && BS->HandleProtocol(h, &EFI_LOADED_IMAGE_GUID, (void **)&child) == EFI_SUCCESS && (o = balloc((n + 1) * 2))) {
+        for (i = 0; i <= n; i++) o[i] = (u8)m->opts[i];
         child->LoadOptions = o;
         child->LoadOptionsSize = (UINT32)((n + 1) * 2);
     }
-    put("booting "); put(m->title); put("\n");
     BS->StartImage(h, 0, 0);
     put("mag-boot: "); put(m->path); put(" came back\n");
 }
 
-/* a line from the keyboard into s, shown after prompt; 0 on escape */
-static int readline(const char *prompt, char *s, UINTN cap)
-{
-    EFI_INPUT_KEY k;
-    UINTN n = b_len(s);
-    char c[2] = { 0, 0 };
+/* ---- handing over ---- */
 
-    put(prompt); put(s);
-    for (;;) {
-        k = getkey(-1);
-        if (k.ScanCode == SCAN_ESC) { put("\n"); return 0; }
-        if (k.UnicodeChar == '\r') { put("\n"); return 1; }
-        if (k.UnicodeChar == 8) { if (n) { s[--n] = 0; put("\b \b"); } continue; }
-        if (k.UnicodeChar >= ' ' && k.UnicodeChar < 127 && n + 1 < cap) {
-            s[n++] = c[0] = (char)k.UnicodeChar;
-            s[n] = 0;
-            put(c);
-        }
-    }
+static u64 stage_alloc(u64 n)
+{
+    static EFI_PHYSICAL_ADDRESS a;
+    static UINTN pages;
+    if (pages) BS->FreePages(a, pages);
+    n = up(n, 0x200000);
+    pages = (UINTN)((n + 0x200000) >> 12);
+    a = 0xffffffff;
+    if (BS->AllocatePages(1, EFI_LOADER_DATA, pages, &a) != EFI_SUCCESS) { pages = 0; return 0; }
+    stage = (u8 *)(UINTN)up(a, 0x200000);
+    return n;
 }
 
-static void ls(const char *dir)
-{
-    EFI_FILE *d = b_open(dir);
-    UINT64 info[64];
-    EFI_FILE_INFO *fi = (EFI_FILE_INFO *)info;
-    char name[128];
-    UINTN n, i;
+static u8 *mmap;
+static UINTN mmcap;
+static u64 *pt;
 
-    if (!d) { put("ls: "); put(dir); put(": not there\n"); return; }
-    for (;;) {
-        n = sizeof info;
-        if (d->Read(d, &n, info) != EFI_SUCCESS || n == 0) break;
-        for (i = 0; fi->FileName[i] && i < sizeof name - 1; i++) name[i] = (char)fi->FileName[i];
-        name[i] = 0;
-        if (b_eq(name, ".") || b_eq(name, "..")) continue;
-        put(name); put(fi->Attribute & EFI_FILE_DIRECTORY ? "/\n" : "\n");
+static int machine_md(struct bfile *k)
+{
+    EFI_GRAPHICS_OUTPUT *g;
+    struct { u64 addr, size; u32 h, w, stride, r, gr, b, x; } fb;
+    u64 st = (UINTN)ST;
+    UINTN key, dsz = 0, sz = 0;
+    u32 ver = 0;
+    int i;
+    if (BS->LocateProtocol(&EFI_GOP_GUID, 0, (void **)&g) == EFI_SUCCESS && g->Mode && g->Mode->FrameBufferBase && g->Mode->Info->PixelFormat < 3) {
+        EFI_GOP_INFO *in = g->Mode->Info;
+        memset(&fb, 0, sizeof fb);
+        fb.addr = g->Mode->FrameBufferBase; fb.size = g->Mode->FrameBufferSize;
+        fb.h = in->VerticalResolution; fb.w = in->HorizontalResolution; fb.stride = in->PixelsPerScanLine;
+        fb.r = in->PixelFormat == 0 ? 0xff : in->PixelFormat == 1 ? 0xff0000 : in->RedMask;
+        fb.gr = in->PixelFormat < 2 ? 0xff00 : in->GreenMask;
+        fb.b = in->PixelFormat == 0 ? 0xff0000 : in->PixelFormat == 1 ? 0xff : in->BlueMask;
+        fb.x = in->PixelFormat < 2 ? 0xff000000 : in->ReservedMask;
+        md_add(k, 0x1005, &fb, sizeof fb);
     }
-    d->Close(d);
+    md_add(k, 0xc, &st, 8);
+    md_add(k, 0x1008, sizeof(void *) == 8 ? "amd64" : "i386", 6);
+    if (!pt && !(pt = balloc(10 * 4096))) return -1;
+    BS->GetMemoryMap(&sz, 0, &key, &dsz, &ver);
+    mmcap = sz + 32 * dsz;
+    if (!(mmap = balloc(mmcap + 32))) return -1;
+    for (i = 0; ; i++) {
+        sz = mmcap;
+        if (i == 4 || BS->GetMemoryMap(&sz, mmap + 32, &key, &dsz, &ver) != EFI_SUCCESS) { bfree(mmap, mmcap + 32); return -1; }
+        if (BS->ExitBootServices(self, key) == EFI_SUCCESS) break;
+    }
+    memcpy(mmap, &(u64){ sz }, 8); memcpy(mmap + 8, &(u64){ dsz }, 8); memcpy(mmap + 16, &ver, 4);
+    mmcap = sz + 32;
+    /* the firmware's runtime half stays where it is */
+    {
+        UINTN at, n = 0;
+        u8 *v = mmap + 32 + sz;
+        (void)v;
+        for (at = 0; at < sz; at += dsz) {
+            EFI_MEMORY_DESCRIPTOR *d = (void *)(mmap + 32 + at);
+            if (d->Attribute >> 63) { d->VirtualStart = d->PhysicalStart; n++; }
+        }
+        if (n) {
+            static u8 rt[16384];
+            UINTN o = 0;
+            for (at = 0; at < sz && o + dsz <= sizeof rt; at += dsz) if (((EFI_MEMORY_DESCRIPTOR *)(mmap + 32 + at))->Attribute >> 63) { memcpy(rt + o, mmap + 32 + at, dsz); o += dsz; }
+            ST->RuntimeServices->SetVirtualAddressMap(o, dsz, ver, (void *)rt);
+        }
+    }
+    return 0;
 }
 
-static void shell(void)
-{
-    char line[B_LINE], *arg, *t;
+static u8 *machine_big(u8 *q, u8 *base) { md_put(&q, 0x8000 | 0x1004, mmap, (u32)mmcap, base); return q; }
 
-    put("mag-boot shell: ls [DIR], cat FILE, boot N, reboot, poweroff, exit\n");
-    for (;;) {
-        line[0] = 0;
-        if (!readline("mag-boot> ", line, sizeof line)) continue;
-        for (arg = line; *arg && *arg != ' '; arg++)
-            ;
-        if (*arg) *arg++ = 0;
-        if (b_eq(line, "ls")) ls(arg);
-        else if (b_eq(line, "cat")) { if ((t = b_slurp(arg))) { put(t); BS->FreePool(t); } else { put("cat: "); put(arg); put(": not there\n"); } }
-        else if (b_eq(line, "boot")) { if (b_num(arg) < nent) boot(&ent[b_num(arg)]); }
-        else if (b_eq(line, "reboot")) ST->RuntimeServices->ResetSystem(EFI_RESET_COLD, 0, 0, 0);
-        else if (b_eq(line, "poweroff")) ST->RuntimeServices->ResetSystem(EFI_RESET_SHUTDOWN, 0, 0, 0);
-        else if (b_eq(line, "exit")) return;
-        else if (*line) { put(line); put(": ls, cat, boot, reboot, poweroff, exit\n"); }
-    }
+static void enter(u64 entry, u64 modulep, u64 kernend)
+{
+    u64 *sp = tables(pt);
+    u8 *code = (u8 *)(pt + 9 * 512);
+    sp[0] = entry; sp[1] = modulep << 32; sp[2] = kernend;
+    /* cli; mov %rcx,%rsp; mov %rdx,%cr3; ret: from a page both page tables have in the same place */
+    memcpy(code, "\xfa\x48\x89\xcc\x0f\x22\xda\xc3", 8);
+    ((void (*)(u64 *, u64 *))code)(sp, pt);
+    for (;;) {}
 }
 
-static void menu(void)
+static void machine_env(void)
 {
-    EFI_INPUT_KEY k;
-    long left = btimeout * 1000L;
-    int sel = bdefault, i;
-
-    if (btimeout == 0) boot(&ent[sel]);
-    for (;;) {
-        ST->ConOut->ClearScreen(ST->ConOut);
-        put("mag-boot\n\n");
-        for (i = 0; i < nent; i++) {
-            ST->ConOut->SetAttribute(ST->ConOut, i == sel ? EFI_WHITE | EFI_BG_BLUE : EFI_LIGHTGRAY);
-            put(i == sel ? " > " : "   "); put(ent[i].title); put("\n");
-        }
-        ST->ConOut->SetAttribute(ST->ConOut, EFI_LIGHTGRAY);
-        put("\nenter boots, e edits the options, c is a shell\n");
-        if (left > 0) { put("booting in "); putnum((int)(left / 1000)); put("s\n"); }
-        k = getkey(left > 0 ? 1000 : -1);
-        if (!k.ScanCode && !k.UnicodeChar) {
-            if ((left -= 1000) <= 0) boot(&ent[sel]);
-            continue;
-        }
-        left = 0;
-        if (k.ScanCode == SCAN_UP && sel > 0) sel--;
-        else if (k.ScanCode == SCAN_DOWN && sel < nent - 1) sel++;
-        else if (k.UnicodeChar == '\r') boot(&ent[sel]);
-        else if (k.UnicodeChar == 'e') { put("\n"); if (readline("options: ", ent[sel].opts, sizeof ent[sel].opts)) boot(&ent[sel]); }
-        else if (k.UnicodeChar == 'c') { put("\n"); shell(); }
+    static const EFI_GUID a2 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } }, a1 = { 0xeb9d2d30, 0x2d88, 0x11d3, { 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } },
+        s3 = { 0xf2fd1544, 0x9794, 0x4a2c, { 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94 } }, s2 = { 0xeb9d2d31, 0x2d88, 0x11d3, { 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } };
+    const u8 *r = 0, *m3 = 0, *m2 = 0;
+    EFI_GRAPHICS_OUTPUT *g;
+    UINTN i;
+    for (i = 0; i < ST->NumberOfTableEntries; i++) {
+        EFI_CONFIGURATION_TABLE *t = &ST->ConfigurationTable[i];
+        if (!memcmp(&t->VendorGuid, &a2, 16)) r = t->VendorTable;
+        if (!memcmp(&t->VendorGuid, &a1, 16) && !r) r = t->VendorTable;
+        if (!memcmp(&t->VendorGuid, &s3, 16)) m3 = t->VendorTable;
+        if (!memcmp(&t->VendorGuid, &s2, 16)) m2 = t->VendorTable;
     }
+    if (r) acpi(r);
+    if (m2) { env_hex("hint.smbios.0.mem", (UINTN)m2); smbios((u8 *)(UINTN)g32(m2 + 0x18), g16(m2 + 0x16), m2[6] << 8 | m2[7]); }
+    else if (m3) { env_hex("hint.smbios.0.mem", (UINTN)m3); smbios((u8 *)(UINTN)g64(m3 + 0x10), g32(m3 + 0xc), m3[7] << 8 | m3[8]); }
+    env_hex("efi-version", ST->Hdr.Revision);
+    if (BS->LocateProtocol(&EFI_GOP_GUID, 0, (void **)&g) != EFI_SUCCESS && !env_get("console")) env_set("console", "comconsole");
 }
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 {
     EFI_LOADED_IMAGE *li;
-    EFI_SIMPLE_FILE_SYSTEM *fs;
-
     ST = st;
     BS = st->BootServices;
     self = image;
     BS->SetWatchdogTimer(0, 0, 0, 0);
-    if (BS->HandleProtocol(image, &EFI_LOADED_IMAGE_GUID, (void **)&li) != EFI_SUCCESS ||
-        BS->HandleProtocol(li->DeviceHandle, &EFI_SIMPLE_FILE_SYSTEM_GUID, (void **)&fs) != EFI_SUCCESS ||
-        fs->OpenVolume(fs, &vol) != EFI_SUCCESS) {
-        put("mag-boot: cannot read the boot partition\n");
-        BS->Stall(5000000);
-        return EFI_LOAD_ERROR;
-    }
-    readcfg();
-    if (bdefault >= nent) bdefault = 0;
-    if (nent) menu();
-    shell();
+    if (BS->HandleProtocol(image, &EFI_LOADED_IMAGE_GUID, (void **)&li) == EFI_SUCCESS) espdev = li->DeviceHandle;
+    find_disks();
+    read_cfg();
+    run();
     return EFI_SUCCESS;
 }
 #endif /* MAG_EFI */
+
+#ifdef MAG_BIOS
+/* ---- BIOS ----
+ *
+ * two things in one image: the disk's first sector, which finds the freebsd-boot partition of the GPT and loads it at
+ * 0x7c00, and what is in that partition, this program. it runs in 32-bit mode without paging and drops to real mode
+ * for each BIOS call. below 1 MB: 0x7000 the real mode stack, 0x7c00 the program, 0x6fff0 its stack, 0x70000 a
+ * buffer the BIOS can reach */
+
+__asm__(
+".section .mbr,\"awx\"\n.code16\n"
+"   cli; xorw %ax,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%ss; movw $0x7c00,%sp; cld\n"
+"   movw $0x7c00,%si; movw $0x600,%di; movw $256,%cx; rep movsw; ljmp $0,$m1\n"
+"m1: sti; testb $0x80,%dl; jnz 1f; movb $0x80,%dl\n"
+"1:  movb %dl,0x5ff\n"
+"   movl $1,%ebx; movw $0x800,%di; call mread\n"            /* the GPT's header */
+"   cmpl $0x20494645,0x800; jne mfail\n"                    /* "EFI " */
+"   movl 0x848,%ebx; movl 0x850,%ebp\n"                     /* where its entries are, how many */
+"2:  movw $0x800,%di; pushw %di; call mread; popw %si; incl %ebx\n"
+"3:  cmpl $0x83bd6b9d,(%si); jne 4f; cmpl $0x11dc7f41,4(%si); je mfound\n"
+"4:  decl %ebp; jz mfail; addw $128,%si; cmpw $0xa00,%si; jb 3b; jmp 2b\n"
+"mfound: movl 32(%si),%ebx; movl 40(%si),%ebp; subl %ebx,%ebp; incl %ebp\n"
+"   cmpl $768,%ebp; jbe 5f; movl $768,%ebp\n"               /* up to 0x67c00 */
+"5:  movw $0x7c0,%ax\n"
+"6:  movw %ax,%es; pushw %ax; xorw %di,%di; call mreades; popw %ax; addw $32,%ax; incl %ebx; decl %ebp; jnz 6b\n"
+"   movb 0x5ff,%dl; ljmp $0,$0x7c00\n"
+"mread: pushw %ds; popw %es\n"
+"mreades: pushal; pushl $0; pushl %ebx; pushw %es; pushw %di; pushw $1; pushw $16; movw %sp,%si\n"
+"   movb $0x42,%ah; movb 0x5ff,%dl; int $0x13; jc mfail; addw $16,%sp; popal; ret\n"
+"mfail: movw $mmsg,%si\n"
+"7:  lodsb; testb %al,%al; jz 8f; movw $7,%bx; movb $0x0e,%ah; int $0x10; jmp 7b\n"
+"8:  hlt; jmp 8b\n"
+"mmsg: .asciz \"mag-boot: this disk has no boot partition\"\n"
+
+".section .start,\"awx\"\n.code16\n.globl start16\n"
+"start16: cli; xorw %ax,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%ss; movw $0x7000,%sp; cld\n"
+"   movb %dl,b_drive\n"
+"   movw $0x2401,%ax; int $0x15; inb $0x92,%al; orb $2,%al; andb $0xfe,%al; outb %al,$0x92\n"
+"   cli; lgdt b_gdtr; movl %cr0,%eax; orl $1,%eax; movl %eax,%cr0; ljmpl $8,$1f\n"
+".code32\n"
+"1:  movw $16,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%fs; movw %ax,%gs; movw %ax,%ss; movl $0x6fff0,%esp\n"
+"   movl $__bss_start,%edi; movl $__bss_end,%ecx; subl %edi,%ecx; xorl %eax,%eax; rep stosb\n"
+"   call bios_main\n"
+"2:  hlt; jmp 2b\n"
+/* a BIOS call: the registers go in and come back in b_reg */
+".globl b_int\n"
+"b_int: pushal; pushfl; sidt b_idt; movl %esp,b_esp; ljmp $24,$1f\n"
+".code16\n"
+"1:  movw $32,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%ss; movl %cr0,%eax; andl $0xfffffffe,%eax; movl %eax,%cr0; ljmp $0,$2f\n"
+"2:  xorw %ax,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%fs; movw %ax,%gs; movw %ax,%ss; movl $0x7000,%esp; lidt b_ivt\n"
+"   movb b_num_,%al; movb %al,3f+1\n"
+"   movw b_reg+24,%es; movl b_reg+4,%ebx; movl b_reg+8,%ecx; movl b_reg+12,%edx; movl b_reg+16,%esi; movl b_reg+20,%edi; movl b_reg,%eax\n"
+"   jmp 4f\n"                   /* the processor has to see the new number */
+"4:  sti\n"
+"3:  int $0\n"
+"   cli; pushfl; pushw %ds; pushw $0; popw %ds; movl %eax,b_reg; movl %ebx,b_reg+4; movl %ecx,b_reg+8; movl %edx,b_reg+12; movl %esi,b_reg+16; movl %edi,b_reg+20\n"
+"   movw %es,b_reg+24; popw %ax; popl %eax; movl %eax,b_reg+28; cld\n"
+"   lgdt b_gdtr; movl %cr0,%eax; orl $1,%eax; movl %eax,%cr0; ljmpl $8,$5f\n"
+".code32\n"
+"5:  movw $16,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%fs; movw %ax,%gs; movw %ax,%ss; movl b_esp,%esp; lidt b_idt; popfl; popal; ret\n"
+/* the kernel wants 64-bit mode: b_pt is its first page table, b_sp its first stack */
+".globl b_long\n"
+"b_long: cli; movl %cr4,%eax; orl $0x20,%eax; movl %eax,%cr4; movl b_pt,%eax; movl %eax,%cr3\n"
+"   movl $0xc0000080,%ecx; rdmsr; orl $0x100,%eax; wrmsr; movl %cr0,%eax; orl $0x80000000,%eax; movl %eax,%cr0\n"
+"   movl b_sp,%ebx; ljmp $40,$6f\n"
+"6:  .byte 0x89,0xdc,0xc3\n"    /* mov %ebx,%esp; ret, in 64-bit mode */
+".globl b_drive, b_reg, b_num_, b_pt, b_sp\n"
+"b_drive: .byte 0\nb_num_: .byte 0\n.balign 4\nb_reg: .fill 8,4,0\nb_esp: .long 0\nb_pt: .long 0\nb_sp: .long 0\n"
+"b_ivt: .word 0x3ff\n.long 0\nb_idt: .word 0\n.long 0\n"
+".balign 8\nb_gdt: .quad 0, 0x00cf9a000000ffff, 0x00cf92000000ffff, 0x00009a000000ffff, 0x000092000000ffff, 0x00af9a000000ffff\n"
+"b_gdtr: .word 47\n.long b_gdt\n"
+".text\n");
+
+extern u8 b_drive, b_num_;
+extern u32 b_pt, b_sp;
+extern struct { u32 ax, bx, cx, dx, si, di, es, fl; } b_reg;
+void b_int(void);
+void b_long(void) __attribute__((noreturn));
+
+#define LOW ((u8 *)0x70000)
+static int bios(int n) { b_num_ = n; b_int(); return b_reg.fl & 1; }
+
+static int attr = 7;
+static void put(const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '\n') { b_reg.ax = 0x0e0d; b_reg.bx = 7; bios(0x10); }
+        else if (attr != 7) { b_reg.ax = 0x0900 | (u8)*s; b_reg.bx = attr; b_reg.cx = 1; bios(0x10); }
+        b_reg.ax = 0x0e00 | (u8)*s; b_reg.bx = attr & 0xff; bios(0x10);
+    }
+}
+static void color(int sel) { attr = sel ? 0x1f : 7; }
+static void cls(void) { attr = 7; b_reg.ax = 3; bios(0x10); }
+static u32 ticks(void) { b_reg.ax = 0; bios(0x1a); return b_reg.cx << 16 | (b_reg.dx & 0xffff); }
+
+static int getkey(long ms)
+{
+    u32 t0 = ticks();
+    for (;;) {
+        b_reg.ax = 0x100;
+        bios(0x16);
+        if (!(b_reg.fl & 0x40)) {
+            int c, s;
+            b_reg.ax = 0;
+            bios(0x16);
+            c = b_reg.ax & 0xff; s = b_reg.ax >> 8 & 0xff;
+            if (c && c != 0xe0) return c < 128 ? c : '?';
+            if (s == 0x48) return K_UP;
+            if (s == 0x50) return K_DOWN;
+            continue;
+        }
+        if (ms >= 0) {
+            u32 t = ticks();
+            if (t < t0) t0 = 0;         /* midnight */
+            if ((t - t0) * 55 >= (u32)ms) return 0;
+        }
+    }
+}
+
+static void reboot(int off)
+{
+    if (off) { b_reg.ax = 0x5301; b_reg.bx = 0; bios(0x15); b_reg.ax = 0x530e; b_reg.bx = 0; b_reg.cx = 0x102; bios(0x15); b_reg.ax = 0x5307; b_reg.bx = 1; b_reg.cx = 3; bios(0x15); }
+    *(volatile u16 *)0x472 = 0x1234;
+    __asm__ volatile("outb %b0,$0x64" :: "a"(0xfe));
+    for (;;) __asm__("hlt");
+}
+
+static int disk_io(struct disk *d, u64 lba, u32 n, void *buf)
+{
+    u8 *b = buf, *p = (u8 *)0x6000;     /* the packet, under the real mode stack */
+    while (n) {
+        u32 k = 0xf000u >> d->shift, try;
+        if (k > n) k = n;
+        for (try = 0; ; try++) {
+            memset(p, 0, 16);
+            p[0] = 16; p[2] = (u8)k; p[6] = 0; p[7] = 0x70; memcpy(p + 8, &lba, 8);
+            b_reg.ax = 0x4200; b_reg.dx = (u32)(size_t)d->h; b_reg.si = 0x6000;
+            if (!bios(0x13)) break;
+            if (try == 3) return -1;
+            b_reg.ax = 0; b_reg.dx = (u32)(size_t)d->h; bios(0x13);
+        }
+        memcpy(b, LOW, k << d->shift);
+        b += k << d->shift; lba += k; n -= k;
+    }
+    return 0;
+}
+
+static void find_disks(void)
+{
+    u8 *p = (u8 *)0x6000;
+    int i;
+    for (i = 0x80; i < 0x90 && ndisks < B_MAXDISK; i++) {
+        struct disk *d = &disks[ndisks];
+        u32 ss;
+        b_reg.ax = 0x4100; b_reg.bx = 0x55aa; b_reg.dx = i;
+        if (bios(0x13) || (b_reg.bx & 0xffff) != 0xaa55) continue;
+        memset(p, 0, 80); p[0] = 30;
+        b_reg.ax = 0x4800; b_reg.dx = i; b_reg.si = 0x6000;
+        if (bios(0x13)) continue;
+        ss = g16(p + 24);
+        if (ss < 512 || ss > 4096 || ss & (ss - 1)) ss = 512;
+        for (d->shift = 9; 1u << d->shift < ss; d->shift++) {}
+        d->h = (void *)i; d->n = g64(p + 16); d->unit = i;
+        if (!d->n) d->n = (u64)1 << 48;
+        d->first = i == b_drive;
+        ndisks++;
+    }
+}
+
+/* memory: the kernel goes up from 2 MB in the piece that starts there, everything else comes down from its end */
+static u8 smap[64 * 20];
+static u32 nsmap, heap_lo;
+static void find_memory(void)
+{
+    u32 k = 0, i;
+    do {
+        b_reg.ax = 0xe820; b_reg.bx = k; b_reg.cx = 20; b_reg.dx = 0x534d4150; b_reg.es = 0; b_reg.di = 0x6000;
+        if (bios(0x15) || b_reg.ax != 0x534d4150) break;
+        memcpy(smap + 20 * nsmap++, (u8 *)0x6000, 20);
+        k = b_reg.bx;
+    } while (k && nsmap < 64);
+    for (i = 0; i < nsmap; i++) {
+        u64 at = g64(smap + 20 * i), len = g64(smap + 20 * i + 8);
+        if (g32(smap + 20 * i + 16) != 1 || at > X0 || at + len <= X0) continue;
+        heap_lo = at + len > 0xfff00000u ? 0xfff00000u : (u32)(at + len) & ~4095u;
+    }
+}
+static u32 stage_hi;
+static void *balloc(u64 n)
+{
+    u32 k = (u32)up(n ? n : 1, n < 4096 ? 16 : 4096), at;
+    if (n >> 31 || heap_lo < (stage_hi ? stage_hi : (u32)X0) + k) return 0;
+    at = heap_lo - k;
+    if (n >= 4096) at &= ~4095u;
+    heap_lo = at;
+    return memset((void *)at, 0, (size_t)n);
+}
+static void bfree(void *p, u64 n) { if (p && (u32)p == heap_lo) heap_lo += (u32)up(n ? n : 1, n < 4096 ? 16 : 4096); }
+
+static u64 stage_alloc(u64 n)
+{
+    if (heap_lo < (u32)X0 + n + 0x100000) return 0;
+    stage = (u8 *)(u32)X0;
+    stage_hi = (u32)(X0 + n);
+    return n;
+}
+
+static void logo(void)
+{
+    static const char *const c[] = { "       ______________", "     /  ____________  \\", "   /  /  __________  \\  \\", "  /  /  /  ______  \\  \\  \\", " |  |  |  /      \\  |  |  |", " |  |  | |        | |  |  |", " |  |  | |        | |  |  |", " |  |  | |        | |  |  |", " |  |  | |        | |  |  |", " |__|__|_|        |_|__|__|" };
+    int i;
+    for (i = 0; i < 10; i++) { b_reg.ax = 0x200; b_reg.bx = 0; b_reg.dx = (i + 3) << 8 | 48; bios(0x10); put(c[i]); }
+    b_reg.ax = 0x200; b_reg.bx = 0; b_reg.dx = 17 << 8; bios(0x10);
+}
+
+static void chain(struct bentry *e) { (void)e; }
+
+/* a linear screen through VESA, as big as the monitor likes and at most 1920 wide; without one the kernel has VGA's */
+static void screen_md(struct bfile *k)
+{
+    struct { u64 addr, size; u32 h, w, stride, r, g, b, x, bpp; } fb;
+    static u16 modes[256];
+    u8 *v = LOW, *m = LOW + 1024;
+    u32 i, n, w, h, ww = 1024, wh = 768, best = 0, bw = 0;
+    const char *t = env_get("screen.textmode");
+    if (t && *t == '1') return;
+    memset(v, 0, 512); memcpy(v, "VBE2", 4);
+    b_reg.ax = 0x4f00; b_reg.es = 0x7000; b_reg.di = 0; bios(0x10);
+    if ((b_reg.ax & 0xffff) != 0x4f || memcmp(v, "VESA", 4) || g16(v + 4) < 0x200) return;
+    { u16 *l = (u16 *)((u32)g16(v + 16) * 16 + g16(v + 14)); for (n = 0; n < 256 && l[n] != 0xffff; n++) modes[n] = l[n]; }
+    memset(m, 0, 128);
+    b_reg.ax = 0x4f15; b_reg.bx = 1; b_reg.cx = b_reg.dx = 0; b_reg.es = 0x7000; b_reg.di = 1024; bios(0x10);
+    if ((b_reg.ax & 0xffff) == 0x4f && m[1] == 0xff && m[54]) { ww = m[56] | (m[58] & 0xf0) << 4; wh = m[59] | (m[61] & 0xf0) << 4; }
+    if (ww < 640 || ww > 1920) { ww = 1024; wh = 768; }
+    for (i = 0; i < n; i++) {
+        b_reg.ax = 0x4f01; b_reg.cx = modes[i]; b_reg.es = 0x7000; b_reg.di = 1024; bios(0x10);
+        if ((b_reg.ax & 0xffff) != 0x4f || (g16(m) & 0x99) != 0x99 || m[25] != 32 || m[27] != 6) continue;
+        w = g16(m + 18); h = g16(m + 20);
+        if (w <= ww && h <= wh && w * h > bw) { bw = w * h; best = modes[i]; }
+    }
+    if (!best) return;
+    b_reg.ax = 0x4f01; b_reg.cx = best; b_reg.es = 0x7000; b_reg.di = 1024; bios(0x10);
+    memset(&fb, 0, sizeof fb);
+    fb.addr = g32(m + 40); fb.w = g16(m + 18); fb.h = g16(m + 20); fb.bpp = 32;
+    n = g16(v + 4) >= 0x300 && g16(m + 50) ? g16(m + 50) : g16(m + 16);
+    fb.stride = n / 4; fb.size = (u64)n * fb.h;
+    fb.r = 0xffu << m[32]; fb.g = 0xffu << m[34]; fb.b = 0xffu << m[36]; fb.x = ~(fb.r | fb.g | fb.b);
+    b_reg.ax = 0x4f02; b_reg.bx = best | 0x4000; bios(0x10);
+    if ((b_reg.ax & 0xffff) == 0x4f) md_add(k, 0x1007, &fb, sizeof fb);
+}
+
+static u64 *pt;
+static int machine_md(struct bfile *k)
+{
+    if (!pt && !(pt = balloc(10 * 4096))) return -1;
+    screen_md(k);
+    return 0;
+}
+static u8 *machine_big(u8 *q, u8 *base) { md_put(&q, 0x8000 | 0x1001, smap, nsmap * 20, base); return q; }
+
+static void enter(u64 entry, u64 modulep, u64 kernend)
+{
+    u64 *sp = tables(pt);
+    sp[0] = entry; sp[1] = modulep << 32; sp[2] = kernend;
+    b_pt = (u32)pt; b_sp = (u32)sp;
+    b_long();
+}
+
+static void machine_env(void)
+{
+    u32 ebda = (u32)*(volatile u16 *)0x40e << 4, a, i;
+    u8 s;
+    const u8 *r = 0;
+    for (a = ebda >= 0x80000 && ebda < 0xa0000 ? ebda : 0xe0000; a < 0x100000 && !r; a += 16) {
+        if (a >= ebda + 1024 && a < 0xe0000) a = 0xe0000;
+        if (memcmp((u8 *)a, "RSD PTR ", 8)) continue;
+        for (s = 0, i = 0; i < 20; i++) s += ((u8 *)a)[i];
+        if (!s) r = (u8 *)a;
+    }
+    if (r) acpi(r);
+    for (a = 0xf0000; a < 0x100000; a += 16)
+        if (!memcmp((u8 *)a, "_SM_", 4)) { const u8 *m = (u8 *)a; env_hex("hint.smbios.0.mem", a); smbios((u8 *)g32(m + 0x18), g16(m + 0x16), m[6] << 8 | m[7]); return; }
+    for (a = 0xf0000; a < 0x100000; a += 16)
+        if (!memcmp((u8 *)a, "_SM3_", 5)) { const u8 *m = (u8 *)a; env_hex("hint.smbios.0.mem", a); smbios((u8 *)(u32)g64(m + 0x10), g32(m + 0xc), m[7] << 8 | m[8]); return; }
+}
+
+void bios_main(void)
+{
+    u32 a, b, c, d;
+    find_memory();
+    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000));
+    if (a >= 0x80000001) __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001)); else d = 0;
+    if (!(d >> 29 & 1)) { put("mag-boot: this processor is 32-bit, and this Chamesle is for 64-bit ones\n"); for (;;) __asm__("hlt"); }
+    if (heap_lo < 0x8000000) { put("mag-boot: not enough memory\n"); for (;;) __asm__("hlt"); }
+    find_disks();
+    run();
+}
+#endif /* MAG_BIOS */
+#endif /* MAG_BOOT */

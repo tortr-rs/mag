@@ -58,7 +58,9 @@ typedef struct EFI_SIMPLE_TEXT_OUTPUT {
 
 typedef struct {
     EFI_TABLE_HEADER Hdr;
-    void *GetTime, *SetTime, *GetWakeupTime, *SetWakeupTime, *SetVirtualAddressMap, *ConvertPointer;
+    void *GetTime, *SetTime, *GetWakeupTime, *SetWakeupTime;
+    EFI_STATUS (EFIAPI *SetVirtualAddressMap)(UINTN, UINTN, UINT32, void *);
+    void *ConvertPointer;
     void *GetVariable, *GetNextVariableName, *SetVariable, *GetNextHighMonotonicCount;
     void (EFIAPI *ResetSystem)(UINTN type, EFI_STATUS, UINTN, void *);
 } EFI_RUNTIME_SERVICES;
@@ -89,8 +91,13 @@ typedef struct {
     void *GetNextMonotonicCount;
     EFI_STATUS (EFIAPI *Stall)(UINTN);
     EFI_STATUS (EFIAPI *SetWatchdogTimer)(UINTN, UINT64, UINTN, CHAR16 *);
+    void *ConnectController, *DisconnectController, *OpenProtocol, *CloseProtocol, *OpenProtocolInformation, *ProtocolsPerHandle;
+    EFI_STATUS (EFIAPI *LocateHandleBuffer)(UINTN, const EFI_GUID *, void *, UINTN *, EFI_HANDLE **);
+    EFI_STATUS (EFIAPI *LocateProtocol)(const EFI_GUID *, void *, void **);
 } EFI_BOOT_SERVICES;
 #define EFI_LOADER_DATA 2
+
+typedef struct { EFI_GUID VendorGuid; void *VendorTable; } EFI_CONFIGURATION_TABLE;
 
 typedef struct {
     EFI_TABLE_HEADER Hdr;
@@ -105,7 +112,7 @@ typedef struct {
     EFI_RUNTIME_SERVICES *RuntimeServices;
     EFI_BOOT_SERVICES *BootServices;
     UINTN NumberOfTableEntries;
-    void *ConfigurationTable;
+    EFI_CONFIGURATION_TABLE *ConfigurationTable;
 } EFI_SYSTEM_TABLE;
 
 typedef struct {
@@ -147,9 +154,50 @@ typedef struct EFI_SIMPLE_FILE_SYSTEM {
     EFI_STATUS (EFIAPI *OpenVolume)(struct EFI_SIMPLE_FILE_SYSTEM *, EFI_FILE **);
 } EFI_SIMPLE_FILE_SYSTEM;
 
+typedef struct {
+    UINT32 Type;
+    EFI_PHYSICAL_ADDRESS PhysicalStart;
+    UINT64 VirtualStart, NumberOfPages, Attribute;
+} EFI_MEMORY_DESCRIPTOR;
+
+typedef struct {
+    UINT32 MediaId;
+    BOOLEAN RemovableMedia, MediaPresent, LogicalPartition, ReadOnly, WriteCaching;
+    UINT32 BlockSize, IoAlign;
+    UINT64 LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct EFI_BLOCK_IO {
+    UINT64 Revision;
+    EFI_BLOCK_IO_MEDIA *Media;
+    void *Reset;
+    EFI_STATUS (EFIAPI *ReadBlocks)(struct EFI_BLOCK_IO *, UINT32, UINT64, UINTN, void *);
+} EFI_BLOCK_IO;
+
+typedef struct {
+    UINT32 Version, HorizontalResolution, VerticalResolution, PixelFormat;
+    UINT32 RedMask, GreenMask, BlueMask, ReservedMask;
+    UINT32 PixelsPerScanLine;
+} EFI_GOP_INFO;
+
+typedef struct {
+    UINT32 MaxMode, Mode;
+    EFI_GOP_INFO *Info;
+    UINTN SizeOfInfo;
+    EFI_PHYSICAL_ADDRESS FrameBufferBase;
+    UINTN FrameBufferSize;
+} EFI_GOP_MODE;
+
+typedef struct EFI_GRAPHICS_OUTPUT {
+    void *QueryMode, *SetMode;
+    EFI_STATUS (EFIAPI *Blt)(struct EFI_GRAPHICS_OUTPUT *, void *, UINT32, UINTN, UINTN, UINTN, UINTN, UINTN, UINTN, UINTN);
+    EFI_GOP_MODE *Mode;
+} EFI_GRAPHICS_OUTPUT;
+
+static const EFI_GUID EFI_BLOCK_IO_GUID = { 0x964e5b21, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
+static const EFI_GUID EFI_GOP_GUID = { 0x9042a9de, 0x23dc, 0x4a38, { 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a } };
 static const EFI_GUID EFI_LOADED_IMAGE_GUID = { 0x5b1b31a1, 0x9562, 0x11d2, { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
 static const EFI_GUID EFI_SIMPLE_FILE_SYSTEM_GUID = { 0x964e5b22, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
 static const EFI_GUID EFI_DEVICE_PATH_GUID = { 0x09576e91, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
-static const EFI_GUID EFI_FILE_INFO_GUID = { 0x09576e92, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
 
 #endif
