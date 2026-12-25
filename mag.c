@@ -9912,18 +9912,22 @@ static int root_run(const char *a, const char *b, const char *c, const char *d, 
 static void root_check(void)
 {
     struct statfs f;
-    const char *how[] = { "-p", "-y" };
-    int i, r, ext;
+    const char *how[] = { "-p", "-y" }, *dev = f.f_mntfromname;
+    char other[1100];
+    int i, r = 0, ext;
     if (statfs("/", &f) < 0) return;
     ext = !strcmp(f.f_fstypename, "ext2fs");
+    /* e2fsck will not touch what is mounted, even read-only, and knows it by its name alone */
+    if (ext && !strncmp(dev, "/dev/", 5)) { snprintf(other, sizeof other, "/dev//%s", dev + 5); dev = other; }
     if (!ext && strcmp(f.f_fstypename, "ufs")) return;
     for (i = 0; i < 2; i++) {
-        r = ext ? root_run("/usr/local/sbin/e2fsck", how[i], f.f_mntfromname, 0, 0) : root_run("/sbin/fsck_ffs", how[i], f.f_mntfromname, 0, 0);
+        r = ext ? root_run("/usr/local/sbin/e2fsck", how[i], dev, 0, 0) : root_run("/sbin/fsck_ffs", how[i], dev, 0, 0);
         if (ext ? r < 4 : r == 0) break;
         w_say("%s: the check said %d", f.f_mntfromname, r);
     }
     /* what the check wrote is on the disk, and what the kernel read before that is old */
-    root_run("/sbin/mount", "-u", "-o", "reload", "/");
+    if (!ext) root_run("/sbin/mount", "-u", "-o", "reload", "/");
+    else if (r & 3) { w_say("%s was repaired, starting again", f.f_mntfromname); w_reboot(W_RB_AUTOBOOT); }
 }
 
 static void noel_boot(void)
