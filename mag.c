@@ -1958,8 +1958,10 @@ enum { APK, CRUX, VOID, EXHERBO, PACMAN, AUR, DEB, RPM, GENTOO, PKGSRC, FREEBSD,
 static const char *const kind_name[] = { "", "crux", "void", "exherbo", "pacman", "aur", "deb", "rpm", "gentoo", "pkgsrc", "freebsd", "dragonfly", "openbsd" };
 #define BUILT(k) ((k) == CRUX || (k) == VOID || (k) == EXHERBO || (k) == AUR)
 /* deb, rpm: alone, by name only. freebsd is a real repo */
-#define OTHER(k) ((k) >= DEB && (k) != FREEBSD)
-#define LISTED(k) ((k) >= GENTOO && (k) != FREEBSD)
+#define OTHER(k) ((k) >= DEB && (k) != FREEBSD && (k) != own)
+#define LISTED(k) ((k) >= GENTOO && (k) != FREEBSD && (k) != own)
+/* Gentoo and the other BSDs have a root each in /compat, and there their packages are the system's own; -1 elsewhere */
+static int own = -1;
 /* pacman's version order once a repo is a pacman one: a machine is one or the other */
 static int alpm_order;
 
@@ -2010,6 +2012,8 @@ static void load_repos(void)
             }
         }
         if (kinds[repo_urls.n] == PACMAN || kinds[repo_urls.n] == AUR) alpm_order = 1;
+        k = kinds[repo_urls.n];
+        if (*root && (k == PKGSRC || k == DFLY || k == OPENBSD || (k == GENTOO && strstr(line, "/binpackages/")))) own = k;
         push(&repo_urls, xstrdup(line));
     }
     free(t); free(f); free(d);
@@ -5594,6 +5598,202 @@ static char *gentoo_deps(const char *s)
     return (char *)b.p;
 }
 
+/* ---- Gentoo's binhost: Packages.gz is the index, a .gpkg.tar a tar with the files in image.tar.xz ----
+ *
+ * a name can be in several categories and have several slots. it stays bare when it is the only one; virtual/x,
+ * app-alternatives/x and the acct ones get their category in front, a slot goes behind: python-3.13 */
+
+struct gent { char *cp, *ver, *slot, *rdep, *path, *size, *desc, *name; long time; int score, multi; };
+static struct gent *gents;
+static int ngents;
+
+static int cmp_gent(const void *a, const void *b)
+{
+    const struct gent *x = a, *y = b;
+    int c = strcmp(x->cp, y->cp);
+    if (!c) c = strcmp(x->slot, y->slot);
+    if (!c) c = -vercmp(x->ver, y->ver);
+    if (!c) c = y->score - x->score;
+    return c ? c : (y->time > x->time) - (y->time < x->time);
+}
+static int cmp_gname(const void *a, const void *b) { return strcmp(strchr((*(struct gent *const *)a)->cp, '/'), strchr((*(struct gent *const *)b)->cp, '/')); }
+
+/* the package an atom means, >=dev-lang/python-3.13:3.13[ssl] */
+static struct gent *gent_find(const char *atom)
+{
+    char *a = xstrdup(atom), *t = a, *slot = NULL, *ver = NULL, *pn = NULL, *s;
+    struct gent *best = NULL;
+    int op = 0, eq = 0, lo = 0, hi = ngents;
+    while (*t && strchr("<>=~", *t)) { if (*t == '=') eq = 1; else op = *t; t++; }
+    if ((s = strchr(t, '['))) *s = 0;
+    if ((s = strstr(t, "::"))) *s = 0;
+    if ((s = strchr(t, ':'))) { *s++ = 0; slot = s; s[strcspn(s, "/=*")] = 0; if (!*slot) slot = NULL; }
+    if ((s = strchr(t, '*'))) { *s = 0; op = '~'; }
+    if (op || eq) { gentoo_pf(t, &pn, &ver); t = pn; }
+    while (lo < hi) { int m = (lo + hi) / 2; if (strcmp(gents[m].cp, t) < 0) lo = m + 1; else hi = m; }
+    for (; lo < ngents && !strcmp(gents[lo].cp, t); lo++) {
+        struct gent *g = &gents[lo];
+        int c = ver ? vercmp(g->ver, ver) : 0;
+        if (slot && strcmp(g->slot, slot)) continue;
+        if (ver && (op == '>' ? c < 0 || (!c && !eq) : op == '<' ? c > 0 || (!c && !eq) : strncmp(g->ver, ver, strlen(ver)) != 0)) continue;
+        if (!best || vercmp(g->ver, best->ver) > 0) best = g;
+    }
+    free(a); free(pn); free(ver);
+    return best;
+}
+
+/* one thing of an RDEPEND: an atom, a ( group ), or || ( a b ), of which the first that is there is taken */
+static int gent_dep(const struct list *w, int *i, struct buf *out)
+{
+    const char *t = w->v[(*i)++];
+    struct gent *g;
+    int ok = 1;
+    if (!strcmp(t, "||")) {
+        if (*i < w->n && !strcmp(w->v[*i], "(")) ++*i;
+        for (ok = 0; *i < w->n && strcmp(w->v[*i], ")"); ) {
+            struct buf b = { 0 };
+            if (gent_dep(w, i, &b) && !ok) { ok = 1; if (b.n) buf_add(out, b.p, b.n); }
+            free(b.p);
+        }
+        ++*i;
+        return ok;
+    }
+    if (!strcmp(t, "(")) {
+        while (*i < w->n && strcmp(w->v[*i], ")")) ok &= gent_dep(w, i, out);
+        ++*i;
+        return ok;
+    }
+    if (t[strlen(t) - 1] == '?') return *i < w->n ? gent_dep(w, i, out) : 1;
+    if (*t == '!' || !strcmp(t, ")")) return 1;
+    if (!(g = gent_find(t))) return 0;
+    buf_add(out, " ", 1); buf_puts(out, g->name);
+    return 1;
+}
+
+static int sync_gentoo_bin(int i)
+{
+    static const char *const keys[] = { "CPV: ", "SLOT: ", "RDEPEND: ", "PATH: ", "SIZE: ", "DESC: ", "BUILD_TIME: ", "USE: " };
+    static const char *const front[] = { "virtual/", "app-alternatives/", "acct-user/", "acct-group/" };
+    char *d = tree_dir(i), *f = fmt("%s/Packages.gz", d), *url = fmt("%s/Packages.gz", repo_urls.v[i]), *p, *next;
+    struct buf t = { 0 }, b = { 0 };
+    struct gent **by = NULL;
+    int bad = 1, j, k, n;
+    mkpath(d, 0755);
+    printf("==> %s\n", url);
+    buf_add(&t, "", 0);
+    if (download(url, f) || unpack_file(f, to_buf, &t)) { say("could not fetch %s", url); goto out; }
+    ngents = 0;
+    for (p = (char *)t.p; p && *p; p = next) {
+        char *v[8] = { 0 }, *line, *ln, *sl, *use;
+        struct gent g;
+        if ((next = strstr(p, "\n\n"))) { *next = 0; next += 2; }
+        for (line = p; line && *line; line = ln) {
+            if ((ln = strchr(line, '\n'))) *ln++ = 0;
+            for (k = 0; k < 8; k++) if (!strncmp(line, keys[k], strlen(keys[k]))) v[k] = line + strlen(keys[k]);
+        }
+        if (!v[0] || !v[3] || !strchr(v[0], '/')) continue;
+        memset(&g, 0, sizeof g);
+        gentoo_pf(v[0], &g.cp, &g.ver);
+        g.slot = xstrdup(v[1] ? v[1] : "0");
+        if ((sl = strchr(g.slot, '/'))) *sl = 0;
+        g.rdep = v[2]; g.path = v[3]; g.size = v[4]; g.desc = v[5]; g.time = v[6] ? atol(v[6]) : 0;
+        use = fmt(" %s ", v[7] ? v[7] : "");
+        g.score = 2 * !strstr(use, " systemd ") + !strstr(use, " selinux ");
+        free(use);
+        if (ngents % 1024 == 0) gents = xrealloc(gents, (ngents + 1024) * sizeof *gents);
+        gents[ngents++] = g;
+    }
+    if (!ngents) { say("%s is broken", url); goto out; }
+    qsort(gents, ngents, sizeof *gents, cmp_gent);
+    for (j = n = 0; j < ngents; j++)      /* the best build of the newest version in each slot */
+        if (!n || strcmp(gents[n - 1].cp, gents[j].cp) || strcmp(gents[n - 1].slot, gents[j].slot)) gents[n++] = gents[j];
+    ngents = n;
+    by = xmalloc(n * sizeof *by);
+    for (j = 0; j < n; j++) {
+        by[j] = &gents[j];
+        if ((j && !strcmp(gents[j - 1].cp, gents[j].cp)) || (j + 1 < n && !strcmp(gents[j + 1].cp, gents[j].cp))) gents[j].multi = 1;
+        for (k = 0; k < 4; k++) if (!strncmp(gents[j].cp, front[k], strlen(front[k]))) gents[j].multi |= 2;
+    }
+    qsort(by, n, sizeof *by, cmp_gname);
+    for (j = 0; j < n; j++) {
+        int o;
+        for (o = j - 1; o >= 0 && !cmp_gname(&by[o], &by[j]); o--)
+            if (strcmp(by[o]->cp, by[j]->cp) && !(by[o]->multi & 2) && !(by[j]->multi & 2)) { by[o]->multi |= 4; by[j]->multi |= 4; }
+    }
+    for (j = 0; j < n; j++) {
+        struct gent *g = &gents[j];
+        char *pn = g->multi & 6 ? xstrdup(g->cp) : xstrdup(strchr(g->cp, '/') + 1), *s;
+        if ((s = strchr(pn, '/'))) *s = '-';
+        g->name = g->multi & 1 ? fmt("%s-%s", pn, g->slot) : xstrdup(pn);
+        free(pn);
+    }
+    for (j = 0; j < n; j++) {
+        struct gent *g = &gents[j];
+        struct buf dep = { 0 }, prov = { 0 };
+        struct list w = words(g->rdep ? g->rdep : "");
+        char *bare = strchr(g->cp, '/') + 1;
+        buf_puts(&dep, "baselayout app-alternatives-sh coreutils");
+        for (k = 0; k < w.n; ) gent_dep(&w, &k, &dep);
+        if (!strcmp(g->name, "baselayout")) { dep.n = 0; buf_add(&dep, "", 0); }
+        if (strcmp(g->name, bare) && !(g->multi & 2)) { buf_puts(&prov, bare); buf_puts(&prov, "="); buf_puts(&prov, g->ver); }
+        field(&b, 'P', g->name); field(&b, 'V', g->ver); field(&b, 'T', g->desc ? g->desc : g->cp); field(&b, 'F', g->path); field(&b, 'S', g->size);
+        if (dep.n) field(&b, 'D', (char *)dep.p);
+        if (prov.n) field(&b, 'p', (char *)prov.p);
+        buf_add(&b, "\n", 1);
+        free(dep.p); free(prov.p);
+        list_free(&w);
+    }
+    bad = write_index(i, &b);
+out:
+    free(by); free(d); free(f); free(url); free(t.p); free(b.p);
+    return bad;
+}
+
+/* a tar that is not compressed */
+static int plain_unpack(const char *file, struct tar *t)
+{
+    static unsigned char b[65536];
+    int fd = open(file, O_RDONLY);
+    ssize_t n = -1;
+    if (fd < 0) return -1;
+    while ((n = read(fd, b, sizeof b)) > 0) tar_out(t, b, n);
+    close(fd);
+    return n < 0 || t->bad || t->left ? -1 : 0;
+}
+
+static int gpkg_unpack(const struct pkg *p, const char *file, const char *stage, struct tar *ctl)
+{
+    char *tmp = fmt("%s.gpkg", stage), *img = fmt("%s.img", stage), *f = NULL;
+    struct list files = { 0 }, dirs = { 0 };
+    struct tar t;
+    int i, ok = -1;
+    memset(ctl, 0, sizeof *ctl);
+    memset(&t, 0, sizeof t);
+    rmtree(stage); rmtree(tmp); rmtree(img);
+    mkpath(tmp, 0755); mkpath(img, 0755);
+    t.dir = tmp;
+    if (plain_unpack(file, &t)) { say("%s: cannot unpack it", p->name); goto out; }
+    tar_free(&t);
+    walk(tmp, "", &files, &dirs);
+    for (i = 0; i < files.n; i++) {
+        size_t l = strlen(files.v[i]);
+        if (strstr(files.v[i], "/image.tar") && strcmp(files.v[i] + l - 4, ".sig")) f = fmt("%s/%s", tmp, files.v[i]);
+    }
+    if (!f) { say("%s: there is no image in it", p->name); goto out; }
+    memset(&t, 0, sizeof t);
+    t.dir = img;
+    if (unpack_file(f, tar_out, &t) || t.bad) { say("%s: cannot unpack its files", p->name); goto out; }
+    free(f); f = fmt("%s/image", img);
+    if (rename(f, stage) < 0) mkpath(stage, 0755);      /* a virtual has none */
+    ok = 0;
+out:
+    tar_free(&t);
+    rmtree(tmp); rmtree(img);
+    list_free(&files); list_free(&dirs);
+    free(tmp); free(img); free(f);
+    return ok;
+}
+
 static int sync_gentoo(int i)
 {
     const char *url = repo_urls.v[i];
@@ -5602,6 +5802,7 @@ static int sync_gentoo(int i)
     struct buf b = { 0 };
     size_t sn;
     int bad = 1, j;
+    if (strstr(url, "/binpackages/")) { free(d); free(f); free(su); free(sf); return sync_gentoo_bin(i); }
     memset(&t, 0, sizeof t);
     mkpath(d, 0755);
     printf("==> %s\n", url);
@@ -5684,7 +5885,9 @@ static int sync_pkgsrc(int i)
     for (p = (char *)t.p; p && *p; p = next) {
         char *line, *ln, *name = NULL, *ver = NULL, *comment = NULL, *file = NULL, *size = NULL, *isz = NULL, *path = NULL;
         struct buf deps = { 0 };
+        int xlib = 0;
         if ((next = strstr(p, "\n\n"))) { *next = 0; next += 2; }
+        buf_puts(&deps, "netbsd-base");
         for (line = p; line && *line; line = ln) {
             char *eq;
             if ((ln = strchr(line, '\n'))) *ln++ = 0;
@@ -5696,12 +5899,16 @@ static int sync_pkgsrc(int i)
             else if (!strcmp(line, "FILE_SIZE")) size = eq;
             else if (!strcmp(line, "SIZE_PKG")) isz = eq;
             else if (!strcmp(line, "PKGPATH")) path = eq;
+            else if (!strcmp(line, "REQUIRES") && !strncmp(eq, "/usr/X11R7/", 11)) xlib = 1;
             else if (!strcmp(line, "DEPENDS")) {
-                size_t l = strcspn(eq, "<>=[{*:");
+                size_t l;
+                if (*eq == '{') eq++;
+                l = strcspn(eq, "<>=[{*:,}");
                 while (l && (eq[l - 1] == '-')) l--;
                 if (l) { if (deps.n) buf_add(&deps, " ", 1); buf_add(&deps, eq, l); }
             }
         }
+        if (xlib) buf_puts(&deps, " netbsd-xbase");
         if (name && ver) {
             char *fn = file ? xstrdup(file) : fmt("%s-%s.tgz", name, ver);
             field(&b, 'P', name); field(&b, 'V', ver); field(&b, 'T', comment); field(&b, 'F', fn); field(&b, 'S', size); field(&b, 'I', isz);
@@ -5710,6 +5917,18 @@ static int sync_pkgsrc(int i)
             free(fn);
         }
         free(name); free(ver); free(deps.p);
+    }
+    {   /* .../NetBSD/x86_64/11.0/All: the system those were built on, whose libc and ld.elf_so they want */
+        const char *e = strstr(base, "/x86_64/");
+        int n = e ? strcspn(e + 8, "/_") : 0;
+        if (n) {
+            static const char *const set[] = { "base", "xbase" };
+            for (int k = 0; k < 2; k++) {
+                char *u = fmt("https://cdn.netbsd.org/pub/NetBSD/NetBSD-%.*s/amd64/binary/sets/%s.tar.xz", n, e + 8, set[k]), *nm = fmt("netbsd-%s", set[k]), *v = xstrndup(e + 8, n);
+                field(&b, 'P', nm); field(&b, 'V', v); field(&b, 'T', "NetBSD itself, from its own sets"); field(&b, 'F', u); buf_add(&b, "\n", 1);
+                free(u); free(nm); free(v);
+            }
+        }
     }
     bad = write_index(i, &b);
 out:
@@ -5795,6 +6014,18 @@ out:
 
 /* ---- OpenBSD: index.txt, the package directory as ls -l lists it ---- */
 
+/* vim-9.1.0-gtk3 is the gtk3 flavor of vim 9.1.0, which pkg_add calls vim--gtk3 */
+static void obsd_name(const char *stem, char **name, char **ver)
+{
+    char *fl;
+    name_ver(stem, 1, name, ver);
+    if ((fl = strchr(*ver, '-'))) {
+        char *n = fmt("%s--%s", *name, fl + 1);
+        *fl = 0;
+        free(*name); *name = n;
+    }
+}
+
 static int sync_openbsd(int i)
 {
     const char *base = repo_urls.v[i];
@@ -5813,7 +6044,7 @@ static int sync_openbsd(int i)
             size_t l = strlen(file);
             if (l > 4 && !strcmp(file + l - 4, ".tgz")) {
                 stem = xstrndup(file, l - 4);
-                name_ver(stem, 1, &name, &ver);
+                obsd_name(stem, &name, &ver);
                 field(&b, 'P', name); field(&b, 'V', ver); field(&b, 'F', file); field(&b, 'S', w.v[4]);
                 buf_add(&b, "\n", 1);
                 free(stem); free(name); free(ver);
@@ -5821,10 +6052,160 @@ static int sync_openbsd(int i)
         }
         list_free(&w);
     }
+    {   /* .../OpenBSD/8.0/packages/amd64: the release whose libc and ld.so they want, base80.tgz */
+        const char *e = strstr(base, "/OpenBSD/"), *a = strrchr(base, '/');
+        int n = e ? strcspn(e + 9, "/") : 0;
+        if (n == 3 && a) {
+            static const char *const set[] = { "base", "xbase" };
+            for (int k = 0; k < 2; k++) {
+                char *u = fmt("%.*s%.3s%s/%s%c%c.tgz", (int)(e + 9 - base), base, e + 9, a, set[k], e[9], e[11]), *nm = fmt("openbsd-%s", set[k]), *v = xstrndup(e + 9, n);
+                field(&b, 'P', nm); field(&b, 'V', v); field(&b, 'T', "OpenBSD itself, from its own sets"); field(&b, 'F', u); buf_add(&b, "\n", 1);
+                free(u); free(nm); free(v);
+            }
+        }
+    }
     bad = write_index(i, &b);
 out:
     free(d); free(f); free(url); free(t); free(b.p);
     return bad;
+}
+
+/* ---- the BSDs' own packages: a .tgz whose +CONTENTS says where its files go ---- */
+
+static char *tar_text(const char *file, const char *name)
+{
+    struct tar t;
+    struct ent *e;
+    char *s = NULL;
+    memset(&t, 0, sizeof t);
+    t.keep = name;
+    if (!unpack_file(file, tar_out, &t) && (e = tar_find(&t, name))) s = xstrndup((char *)e->data.p, e->data.n);
+    tar_free(&t);
+    return s;
+}
+
+static char *pkg_file(const struct pkg *p);
+static void fetch_pkg(const struct pkg *p, const char *file);
+
+/* OpenBSD's list has no dependencies, only the packages do: @depend PATH:SPEC:NAME-VERSION, and @wantlib for X's */
+static void obsd_deps(struct pkg *p)
+{
+    static const char *const xl[] = { "X", "x", "GL", "EGL", "GLU", "gbm", "drm", "ICE", "SM", "fontconfig", "freetype", "pixman-1", "vulkan" };
+    char *file, *c, *line, *next;
+    struct buf d = { 0 };
+    int x = 0, i;
+    if (p->deps || !strncmp(p->name, "openbsd-", 8)) return;
+    file = pkg_file(p);
+    if (!exists(file)) { mkparent(file); fetch_pkg(p, file); }
+    if (!(c = tar_text(file, "+CONTENTS"))) die("%s has no list of its files", file);
+    buf_puts(&d, "openbsd-base");
+    for (line = c; line && *line; line = next) {
+        if ((next = strchr(line, '\n'))) *next++ = 0;
+        if (!strncmp(line, "@depend ", 8)) {
+            char *s = strrchr(line, ':'), *n, *v;
+            if (!s) continue;
+            obsd_name(s + 1, &n, &v);
+            buf_add(&d, " ", 1); buf_puts(&d, n);
+            free(n); free(v);
+        } else if (!strncmp(line, "@wantlib ", 9) && !strchr(line, '/')) {
+            size_t n = strcspn(line + 9, ".");
+            if (n > 1 && (line[9] == 'X' || !strncmp(line + 9, "xcb", 3))) x = 1;
+            for (i = 2; i < 13; i++) if (strlen(xl[i]) == n && !strncmp(line + 9, xl[i], n)) x = 1;
+        }
+    }
+    if (x) buf_puts(&d, " openbsd-xbase");
+    p->deps = xstrdup((char *)d.p);
+    free(d.p); free(c); free(file);
+}
+
+/* a system's own set: OpenBSD's has the kit it relinks its kernel from at boot, which is most of it */
+static int set_unpack(const char *name, const char *file, const char *stage)
+{
+    static const char *const no[] = { "usr/share/relink", "dev", "tmp", "root", "home", "var/run", "var/tmp" };
+    struct tar t;
+    int i, bad;
+    memset(&t, 0, sizeof t);
+    t.dir = stage;
+    bad = unpack_file(file, tar_out, &t) || t.bad;
+    tar_free(&t);
+    if (bad) { say("%s: cannot unpack it", name); return -1; }
+    for (i = 0; i < 7; i++) { char *f = fmt("%s/%s", stage, no[i]); rmtree(f); free(f); }
+    return 0;
+}
+
+static int tgz_unpack(const struct pkg *p, const char *file, const char *stage, struct tar *ctl)
+{
+    char *c = NULL, *in = NULL, *line, *next, *pre = NULL, *cwd = NULL, *last = NULL, *dir = NULL, *from, *to;
+    struct tar t;
+    DIR *d;
+    struct dirent *e;
+    struct stat st;
+    int ok = -1;
+    memset(ctl, 0, sizeof *ctl);
+    memset(&t, 0, sizeof t);
+    rmtree(stage);
+    mkpath(stage, 0755);
+    if (!strncmp(p->name, "openbsd-", 8) || (!strncmp(p->name, "netbsd-", 7) && strstr(p->file, "/sets/"))) return set_unpack(p->name, file, stage);
+    if (!(c = tar_text(file, "+CONTENTS"))) { say("%s: it has no list of its files", p->name); return -1; }
+    in = tar_text(file, "+INSTALL");
+    line = !strncmp(c, "@cwd ", 5) ? c : strstr(c, "\n@cwd ");
+    if (line) { line += *line == '\n' ? 6 : 5; pre = xstrndup(line, strcspn(line, "\n")); }
+    else pre = xstrdup("/usr/local");
+    dir = fmt("%s%s", stage, pre);
+    mkpath(dir, 0755);
+    t.dir = dir;
+    if (unpack_file(file, tar_out, &t) || t.bad) { say("%s: cannot unpack it", p->name); goto out; }
+    if ((d = opendir(dir))) {
+        while ((e = readdir(d))) if (*e->d_name == '+') { from = fmt("%s/%s", dir, e->d_name); if (lstat(from, &st) == 0 && S_ISREG(st.st_mode)) unlink(from); free(from); }
+        closedir(d);
+    }
+    cwd = xstrdup(pre);
+    for (line = c; line && *line; line = next) {
+        char *f = line;
+        if ((next = strchr(line, '\n'))) *next++ = 0;
+        if (!strncmp(line, "@cwd ", 5)) { free(cwd); cwd = xstrdup(line + 5); continue; }
+        if (!strncmp(line, "@sample ", 8) && last) {    /* the settings a new install starts with */
+            size_t l;
+            f = line + 8; l = strlen(f);
+            to = *f == '/' ? fmt("%s%s", stage, f) : fmt("%s%s/%s", stage, pre, f);
+            if (l && f[l - 1] == '/') mkpath(to, 0755);
+            else if (lstat(last, &st) == 0 && S_ISREG(st.st_mode)) { mkparent(to); copy_into(last, to, &st); }
+            free(to);
+            continue;
+        }
+        if (*line == '@') {
+            if (!(f = strchr(line, ' ')) || (strncmp(line, "@bin", 4) && strncmp(line, "@lib", 4) && strncmp(line, "@man", 4) && strncmp(line, "@so", 3)
+                && strncmp(line, "@shell", 6) && strncmp(line, "@file", 5) && strncmp(line, "@info", 5) && strncmp(line, "@rcscript", 9) && strncmp(line, "@static-lib", 11))) continue;
+            f++;
+        }
+        if (!*f || f[strlen(f) - 1] == '/') continue;
+        if (*f == '/') f++;
+        from = fmt("%s/%s", dir, f);
+        if (strcmp(cwd, pre)) {
+            to = fmt("%s%s/%s", stage, !strcmp(cwd, "/") ? "" : cwd, f);
+            if (lstat(from, &st) == 0) { mkparent(to); rename(from, to); free(from); from = to; } else free(to);
+        }
+        free(last); last = from;
+    }
+    /* pkgsrc's: "# FILE: /usr/pkg/etc/x c /usr/pkg/share/examples/x 0644" */
+    for (line = in; line && *line; line = next) {
+        struct list w;
+        if ((next = strchr(line, '\n'))) *next++ = 0;
+        if (strncmp(line, "# FILE: ", 8)) continue;
+        w = words(line + 8);
+        if (w.n >= 3 && strchr(w.v[1], 'c')) {
+            from = *w.v[2] == '/' ? fmt("%s%s", stage, w.v[2]) : fmt("%s/%s", dir, w.v[2]);
+            to = *w.v[0] == '/' ? fmt("%s%s", stage, w.v[0]) : fmt("%s/%s", dir, w.v[0]);
+            if (lstat(from, &st) == 0 && S_ISREG(st.st_mode) && !exists(to)) { mkparent(to); copy_into(from, to, &st); }
+            free(from); free(to);
+        }
+        list_free(&w);
+    }
+    ok = 0;
+out:
+    tar_free(&t);
+    free(c); free(in); free(pre); free(cwd); free(last); free(dir);
+    return ok;
 }
 
 /* ---- recipes and their sources: the ebuild or the port's Makefile, distfiles checked against its sums ---- */
@@ -5967,7 +6348,7 @@ static char *pkg_file(const struct pkg *p)
     if (OTHER(kinds[p->repo]) && is_local(p)) return xstrdup(p->file);
     if (kinds[p->repo] == PACMAN) return fmt("%s/var/cache/mag/pkg/%s", root, p->file);
     if (kinds[p->repo] == FREEBSD) { b = strrchr(p->file, '/'); return fmt("%s/var/cache/mag/pkg/%s", root, b ? b + 1 : p->file); }
-    if (OTHER(kinds[p->repo]) && p->file) { b = strrchr(p->file, '/'); return fmt("%s/var/cache/mag/pkg/%s", root, b ? b + 1 : p->file); }
+    if ((OTHER(kinds[p->repo]) || kinds[p->repo] == own) && p->file) { b = strrchr(p->file, '/'); return fmt("%s/var/cache/mag/pkg/%s", root, b ? b + 1 : p->file); }
     return fmt("%s/var/cache/mag/pkg/%s-%s.apk", root, p->name, p->ver);
 }
 
@@ -5976,7 +6357,8 @@ static char *pkg_url(const struct pkg *p)
     int k = kinds[p->repo];
     char *b, *u;
     if (k == DEB) { struct list w = words(repo_urls.v[p->repo]); u = fmt("%s/%s", w.v[0], p->file); list_free(&w); return u; }
-    if (OTHER(k) || k == FREEBSD) return fmt("%s/%s", repo_urls.v[p->repo], p->file);
+    if (!strncmp(p->file ? p->file : "", "https://", 8)) return xstrdup(p->file);
+    if (OTHER(k) || k == FREEBSD || k == own) return fmt("%s/%s", repo_urls.v[p->repo], p->file);
     b = pac_base(p->repo);
     u = k == PACMAN ? fmt("%s/%s", b, p->file) : fmt("%s/%s-%s.apk", b, p->name, p->ver);
     free(b);
@@ -6143,7 +6525,8 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     struct tar ctl;
     int i, bad = 0, port = BUILT(kinds[p->repo]);
     int (*un)(const struct pkg *, const char *, const char *, struct tar *) = kinds[p->repo] == PACMAN ? pac_unpack : kinds[p->repo] == DEB ? deb_unpack
-        : kinds[p->repo] == RPM ? rpm_unpack : kinds[p->repo] == FREEBSD ? bsd_unpack : unpack;
+        : kinds[p->repo] == RPM ? rpm_unpack : kinds[p->repo] == FREEBSD || kinds[p->repo] == DFLY ? bsd_unpack
+        : kinds[p->repo] == GENTOO ? gpkg_unpack : kinds[p->repo] == PKGSRC || kinds[p->repo] == OPENBSD ? tgz_unpack : unpack;
     list_free(&named);
     named_sorted = 0;
     for (i = 0; i < 2; i++) { free(ids[i].name); ids[i].name = NULL; }
@@ -6363,6 +6746,7 @@ static void plan(struct pkg *p, struct list *order, struct list *stack)
     if (has(order, p->name) || has(stack, p->name)) return;
     if (OTHER(k)) { push(order, p->name); return; }   /* another system's names: its dependencies are not ours to install */
     push(stack, p->name);
+    if (k == OPENBSD) obsd_deps(p);
     if (port && k != AUR) { plan_tool("build-base", order, stack); plan_tool("pkgconf", order, stack); plan_tool("bash", order, stack); }
     if (tree) { plan_tool("tar", order, stack); plan_tool("xz", order, stack); }
     if (k == AUR) { plan_tool("base-devel", order, stack); plan_tool("git", order, stack); }
@@ -6585,7 +6969,14 @@ static int apply(const struct list *order, const struct list *want)
         pending_save();
     }
     run_waiting();
-    triggers(&changed_dirs), bsd_triggers(&changed_dirs);
+    if (own < 0) triggers(&changed_dirs), bsd_triggers(&changed_dirs);
+#ifdef __FreeBSD__
+    if (own == GENTOO) {
+        pid_t pid = fork();
+        if (!pid) { if (!chroot(root) && !chdir("/")) execl("/sbin/ldconfig", "ldconfig", (char *)0); _exit(127); }
+        wait_for(pid);
+    }
+#endif
     after_run();
     {
         char *f = pending_file();
@@ -7056,10 +7447,13 @@ static int fam_mounts(void)
 {
     static const char sh[] =
         "r=/compat/$1; m() { mount -p | awk -v d=\"$1\" '$2 == d { f = 1 } END { exit !f }'; }\n"
+        /* Gentoo's /bin and the rest are links into /usr, which its installer makes and not a package */
+        "[ $1 != gentoo ] || [ -e $r/bin ] || { mkdir -p $r/usr/bin $r/usr/lib $r/usr/lib64; ln -s bin $r/usr/sbin; ln -s usr/bin $r/bin; ln -s usr/bin $r/sbin; ln -s usr/lib $r/lib; ln -s usr/lib64 $r/lib64; }\n"
         "for d in dev proc sys tmp home root etc run; do mkdir -p $r/$d; done\n"
         "m $r/dev || mount -t nullfs /dev $r/dev\n"
+        "case $1 in openbsd|netbsd|dragonfly) kldload -nq bsdpers;; *)\n"
         "m $r/proc || mount -t linprocfs linprocfs $r/proc\n"
-        "m $r/sys || mount -t linsysfs linsysfs $r/sys\n"
+        "m $r/sys || mount -t linsysfs linsysfs $r/sys;; esac\n"
         "m $r/tmp || mount -t nullfs /tmp $r/tmp\n"
         "m $r/root || mount -t nullfs /root $r/root\n"
         "h=$(realpath /home); m $r/home || mount -t nullfs $h $r/home\n"
@@ -7097,8 +7491,9 @@ static int fam_run(int n, char **a)
     if (geteuid()) sys4(544, 0, getpid(), 19, (long)&one);
     if (chroot(r) < 0) die("chroot %s: %s%s", r, strerror(errno), geteuid() ? " (security.bsd.unprivileged_chroot must be 1)" : "");
     if (chdir(cwd) < 0) chdir("/");
-    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
-    unsetenv("LD_LIBRARY_PATH");
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    /* OpenBSD's ld.so knows /usr/local/lib from a file its boot scripts make */
+    if (!strcmp(a[0], "openbsd")) setenv("LD_LIBRARY_PATH", "/usr/local/lib:/usr/X11R6/lib", 1); else unsetenv("LD_LIBRARY_PATH");
     execvp(a[1], a + 1);
     fprintf(stderr, "%s: %s: %s\n", prog, a[1], strerror(errno));
     return errno == ENOENT ? 127 : 126;
@@ -7153,8 +7548,10 @@ static void fam_links(void)
                 const char *p = fs.v[k], *b = strrchr(p, '/');
                 char *full, *l, *t;
                 struct stat st;
-                int bin = b && (!strncmp(p, "usr/bin/", 8) || !strncmp(p, "bin/", 4) || !strncmp(p, "usr/sbin/", 9) || !strncmp(p, "sbin/", 5));
-                if (!bin || strchr(p + (p[0] == 'u' ? 4 : 0), '/') != b || on_path(b + 1)) continue;
+                static const char *const dirs[] = { "usr/bin", "bin", "usr/sbin", "sbin", "usr/local/bin", "usr/local/sbin", "usr/pkg/bin", "usr/pkg/sbin" };
+                int bin = 0, x;
+                for (x = 0; b && x < 8; x++) bin |= strlen(dirs[x]) == (size_t)(b - p) && !strncmp(p, dirs[x], b - p);
+                if (!bin || on_path(b + 1)) continue;
                 full = fmt("%s/%s", r, p);
                 if (lstat(full, &st) == 0 && (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_mode & 0111))) {
                     l = fmt("/usr/local/bin/%s", b + 1);
@@ -7189,6 +7586,7 @@ static int fam_cmd(const char *cmd, int *n, char **a)
         int m = 0;
         for (j = k = 0; j < *n; j++)
             if (!strncmp(a[j], f.v[i], l) && a[j][l] == ':' && a[j][l + 1]) mine[m++] = a[j] + l + 1;
+            else if (!strcmp(f.v[i], "netbsd") && !strncmp(a[j], "pkgsrc:", 7) && a[j][7]) mine[m++] = a[j] + 7;
             else a[k++] = a[j];
         *n = k;
         if (m) {
