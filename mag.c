@@ -10094,7 +10094,7 @@ static void root_check(void)
     }
     /* what the check wrote is on the disk, and what the kernel read before that is old */
     if (!ext) root_run("/sbin/mount", "-u", "-o", "reload", "/");
-    else if (r & 3) { w_say("%s was repaired, starting again", f.f_mntfromname); w_reboot(W_RB_AUTOBOOT); }
+    else if (r < 126 && r & 3) { w_say("%s was repaired, starting again", f.f_mntfromname); w_reboot(W_RB_AUTOBOOT); }
 }
 
 static void noel_boot(void)
