@@ -10102,7 +10102,7 @@ static void root_check(void)
     if (ext && !strncmp(dev, "/dev/", 5)) { snprintf(other, sizeof other, "/dev//%s", dev + 5); dev = other; }
     if (!ext && strcmp(f.f_fstypename, "ufs")) return;
     for (i = 0; i < 2; i++) {
-        r = ext ? root_run("/usr/local/sbin/e2fsck", how[i], dev, 0, 0) : root_run("/sbin/fsck_ffs", how[i], dev, 0, 0);
+        r = ext ? root_run("/usr/sbin/e2fsck", how[i], dev, 0, 0) : root_run("/sbin/fsck_ffs", how[i], dev, 0, 0);
         if (ext ? r < 4 : r == 0) break;
         w_say("%s: the check said %d", f.f_mntfromname, r);
     }
