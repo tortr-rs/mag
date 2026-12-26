@@ -61,7 +61,9 @@ typedef struct {
     void *GetTime, *SetTime, *GetWakeupTime, *SetWakeupTime;
     EFI_STATUS (EFIAPI *SetVirtualAddressMap)(UINTN, UINTN, UINT32, void *);
     void *ConvertPointer;
-    void *GetVariable, *GetNextVariableName, *SetVariable, *GetNextHighMonotonicCount;
+    void *GetVariable, *GetNextVariableName;
+    EFI_STATUS (EFIAPI *SetVariable)(CHAR16 *, EFI_GUID *, UINT32 attr, UINTN, void *);
+    void *GetNextHighMonotonicCount;
     void (EFIAPI *ResetSystem)(UINTN type, EFI_STATUS, UINTN, void *);
 } EFI_RUNTIME_SERVICES;
 #define EFI_RESET_COLD 0
@@ -95,6 +97,7 @@ typedef struct {
     EFI_STATUS (EFIAPI *LocateHandleBuffer)(UINTN, const EFI_GUID *, void *, UINTN *, EFI_HANDLE **);
     EFI_STATUS (EFIAPI *LocateProtocol)(const EFI_GUID *, void *, void **);
 } EFI_BOOT_SERVICES;
+#define EFI_LOADER_CODE 1
 #define EFI_LOADER_DATA 2
 
 typedef struct { EFI_GUID VendorGuid; void *VendorTable; } EFI_CONFIGURATION_TABLE;

@@ -10697,6 +10697,7 @@ static void *balloc(u64 n);             /* zeroed; 0 if there is no more */
 static void bfree(void *p, u64 n);
 static void cls(void);
 static void color(int sel);
+static void trace(const char *s, const char *t);   /* how far it got, for the next system to read */
 enum { K_UP = 256, K_DOWN };
 
 #define B_MAXDISK 16
@@ -11915,6 +11916,8 @@ static void safe_graphics(void)     /* the gpu service reads the variable; these
 }
 
 /* comes back only when it could not */
+static void fail(const char *s, const char *t) { put("mag-boot: "); put(s); put(t); put("\n"); trace(s, t); }
+
 static void start(void)
 {
     char dir[128], p[256];
@@ -11923,31 +11926,33 @@ static void start(void)
     u8 *q, *base;
     struct bfile *k;
     int hole;
-    if (!kernels.n) { put("mag-boot: there is no kernel in /boot\n"); return; }
+    if (!kernels.n) { fail("there is no kernel in /boot", ""); return; }
     path3(dir, sizeof dir, "/boot/", kernels.v[kernels.sel], "");
     path3(p, sizeof p, dir, "/kernel", "");
-    if (!files && !(files = balloc(sizeof *files * B_MAXFILE))) { put("mag-boot: out of memory\n"); return; }
+    if (!files && !(files = balloc(sizeof *files * B_MAXFILE))) { fail("out of memory", ""); return; }
     for (i = 0; i < (u32)nfiles; i++) bfree(files[i].b, files[i].n + 1);
     nfiles = 0;
     root_from();
     safe_graphics();
     put("Noel, "); put(p); put("\n");
-    if (!(k = file_add(p, "elf kernel")) || !elf_ok(k, 2)) { put("mag-boot: can't load kernel "); put(p); put("\n"); return; }
+    if (!(k = file_add(p, "elf kernel")) || !elf_ok(k, 2)) { fail("can't load kernel ", p); return; }
     load_modules(dir);
     env_set("kernelname", p);
+    env_set("loader", "mag-boot");
     env_set("kernel_path", p);
     path3(p, sizeof p, dir, ";", env_get("module_path") ? env_get("module_path") : "/boot/modules");
     if (!env_get("module_path") || !b_pre(env_get("module_path"), dir)) env_set("module_path", p);
     for (i = 0; i < (u32)nfiles; i++) need += file_room(&files[i]);
     need += 4 << 20;            /* the environment and the list */
     /* the kernel makes its first page tables right after what it is given */
-    if (!(stage_n = stage_alloc(need + (24 << 20)))) { put("mag-boot: not enough memory below 4 GB\n"); return; }
-    if (put_kernel(k)) { put("mag-boot: the kernel is damaged\n"); return; }
+    if (!(stage_n = stage_alloc(need + (24 << 20)))) { fail("not enough memory below 4 GB", ""); return; }
+    if (put_kernel(k)) { fail("the kernel is damaged", ""); return; }
     for (i = 1; i < (u32)nfiles; i++) {
         struct bfile *f = &files[i];
-        if (f->type[0] == 'e' && b_eq(f->type, "elf obj module")) { if (put_module(f)) { put("mag-boot: damaged: "); put(f->name); put("\n"); return; } }
+        if (f->type[0] == 'e' && b_eq(f->type, "elf obj module")) { if (put_module(f)) { fail("damaged: ", f->name); return; } }
         else { f->x = up(xend, 4096); f->size = f->n; memcpy(at(f->x), f->b, f->n); xend = f->x + f->n; }
     }
+    trace("started ", k->name);
     entry = g64(k->b + 24);
     envx = up(xend, 4096);
     for (q = at(envx), i = 0; i < (u32)nenv; i++) { size_t n = b_len(env[i]) + 1; memcpy(q, env[i], n); q += n; }
@@ -11967,7 +11972,7 @@ static void start(void)
         md_put(&q, 4, &f->size, 8, base);
         if (i == 0) {       /* the memory map is the last thing the firmware is asked */
             u8 *m;
-            if (machine_md(k)) { put("mag-boot: the firmware would not let go\n"); return; }
+            if (machine_md(k)) { fail("the firmware would not let go", ""); return; }
             m = q;
             memcpy(q, k->md, k->mdn); q += k->mdn;
             hole += m - base;
@@ -12160,7 +12165,7 @@ static int find_root(void)
 
 static void run(void)
 {
-    if (find_root()) { put("mag-boot: no disk here has Chamesle on it\n"); if (!nent) { put("press a key to restart\n"); getkey(-1); reboot(0); } }
+    if (find_root()) { fail("no disk here has Chamesle on it", ""); if (!nent) { put("press a key to restart\n"); getkey(-1); reboot(0); } }
     else { read_conf(); machine_env(); }
     menu();
 }
@@ -12272,6 +12277,16 @@ static int getkey(long ms)
         BS->Stall(10000);
         if (ms > 0) ms = ms > 10 ? ms - 10 : 0;
     }
+}
+
+/* efivar -p -n 6d61672d-626f-6f74-8000-4368616d6573-MagBoot */
+static void trace(const char *s, const char *t)
+{
+    static const EFI_GUID id = { 0x6d61672d, 0x626f, 0x6f74, { 0x80, 0x00, 0x43, 0x68, 0x61, 0x6d, 0x65, 0x73 } };
+    static const CHAR16 name[] = { 'M', 'a', 'g', 'B', 'o', 'o', 't', 0 };
+    char b[200];
+    b_cpy(b, s, sizeof b); b_cat(b, t, sizeof b);
+    ST->RuntimeServices->SetVariable((CHAR16 *)name, (EFI_GUID *)&id, 7, b_len(b), b);
 }
 
 static void reboot(int off) { ST->RuntimeServices->ResetSystem(off ? EFI_RESET_SHUTDOWN : EFI_RESET_COLD, 0, 0, 0); }
@@ -12468,7 +12483,12 @@ static int machine_md(struct bfile *k)
     }
     md_add(k, 0xc, &st, 8);
     md_add(k, 0x1008, sizeof(void *) == 8 ? "amd64" : "i386", 6);
-    if (!pt && !(pt = balloc(10 * 4096))) return -1;
+    if (!pt) {      /* enter() runs from its last page: code, or a strict firmware's page tables stop it */
+        EFI_PHYSICAL_ADDRESS a = 0xffffffff;
+        if (BS->AllocatePages(1, EFI_LOADER_CODE, 10, &a) != EFI_SUCCESS) return -1;
+        pt = (u64 *)(UINTN)a;
+        memset(pt, 0, 10 * 4096);
+    }
     BS->GetMemoryMap(&sz, 0, &key, &dsz, &ver);
     mmcap = sz + 32 * dsz;
     if (!(mmap = balloc(mmcap + 32))) return -1;
@@ -12540,6 +12560,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     self = image;
     BS->SetWatchdogTimer(0, 0, 0, 0);
     if (BS->HandleProtocol(image, &EFI_LOADED_IMAGE_GUID, (void **)&li) == EFI_SUCCESS) espdev = li->DeviceHandle;
+    trace("came up", "");
     find_disks();
     read_cfg();
     run();
@@ -12638,6 +12659,7 @@ static void put(const char *s)
     }
 }
 static void color(int sel) { attr = sel ? 0x1f : 7; }
+static void trace(const char *s, const char *t) { (void)s; (void)t; }
 static void cls(void) { attr = 7; b_reg.ax = 3; bios(0x10); }
 static u32 ticks(void) { b_reg.ax = 0; bios(0x1a); return b_reg.cx << 16 | (b_reg.dx & 0xffff); }
 
