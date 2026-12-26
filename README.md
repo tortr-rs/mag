@@ -1,12 +1,12 @@
 mag
 ===
 
-The package manager, and winchester, the service manager: one C file. It installs prebuilt packages from apk and pacman repos: it reads their signed
-index, works out what a package needs, checks every download against the index and its signature, and puts
+Chamesle's system management in one C file: packages, services, the init (winchester) and the boot loader (mag-boot).
+It installs prebuilt packages from apk and pacman repos, FreeBSD's and more: it reads their signed index, works out what a package needs, checks every download against the index and its signature, and puts
 the files in place. gzip, zstd, tar, rsa, ed25519, OpenPGP and plain http are in mag itself; for https it runs a
 download command (curl, else wget, else ftp).
 
-    ./build.sh               builds ./mag on c.h (x86_64)
+    ./build.sh               builds ./mag on c.h (x86_64); efi, bios: mag-boot
     cc -DLIBC -static mag.c  builds it on a libc, for any other cpu
 
     mag update               gets the index of every repo
@@ -60,17 +60,26 @@ The packagesite is the index, and each package is checked against its sum there 
 sites). Its scripts run, the Lua ones as the sh they amount to, and pkg's triggers after the last package. The rest are listed for `search` and `info`; `mag fetch` gets an
 ebuild or a port's Makefile with its distfiles, checked against their sums.
 
-On Noel a Linux distribution's packages live in a root of their own, with its libc and its names: every
-`/compat/NAME` with an `etc/mag/repos` is one, which mag keeps along with / itself.
+On Noel every other system's packages keep their files in `/compat/NAME`, with that system's libc and names: each
+one with an `etc/mag/repos` is a system mag keeps along with / itself. Their programs run side by side with the rest
+and see the real /, /home and /tmp; Noel gives each its own system's libraries by where it lives.
 
-    mag install arch:htop        from /compat/arch's repos, with its dependencies; htop gets a launcher in /usr/local/bin
-    mag run alpine sh            a program inside one, as you, with your /home and /tmp
-    mag mounts                   mounts what they see of the system (winchester does at boot)
+    mag install arch:htop        from /compat/arch's repos, with its dependencies; htop gets a link in /usr/local/bin
+    mag mounts                   mounts the /proc, /sys and /dev they need (winchester does at boot)
 
-`mag update`, `upgrade`, `search` and `list` go through all of them. `mag run` needs security.bsd.unprivileged_chroot=1
-for anyone but root.
+`mag update`, `upgrade`, `search` and `list` go through all of them.
+
+Chamesle's own parts come as signed packages from chamesle.org/repo, so `mag upgrade` updates the whole system.
 
 `MAG_ROOT` installs somewhere else than /, `MAG_ARCH` overrides the arch, `MAG_FETCH` is the download command.
+
+mag-boot
+--------
+
+`./build.sh efi` and `./build.sh bios` make mag-boot from the same file: Chamesle's boot loader. It finds the partition
+with /boot/noel/kernel on it (UFS, ext4 or ZFS), reads /boot/device.hints and /boot/loader.conf there, shows the menu, puts
+the kernel, its modules and the processor's microcode in memory and starts Noel. The menu has single user mode, a prompt,
+the other kernels in /boot, safe graphics and a verbose start.
 
 winchester
 ----------
