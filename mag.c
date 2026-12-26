@@ -2109,6 +2109,14 @@ static int fetch_ext(const char *url, const char *file)
     return run(av);
 }
 
+/* is the server there and says it has no such file? not asked again and again, and nothing is printed */
+static int not_there(const char *url)
+{
+    char *av[] = { "/bin/sh", "-c", "set -f; [ \"$(${0%% *} -sIL -o /dev/null -w '%{http_code}' ${1:+--cacert $1} \"$2\" 2>/dev/null)\" = 404 ]",
+        (char *)downloader(), access("/etc/ssl/cert.pem", R_OK) ? "" : "/etc/ssl/cert.pem", (char *)url, NULL };
+    return !strncmp(av[3], "curl ", 5) && !run(av);
+}
+
 /* plain http is fetched here, no curl needed. https goes to the downloader */
 static const char *hsize(double b);
 
@@ -2398,7 +2406,7 @@ static void load_index(void)
         struct in *r;
         struct tar t;
         struct ent *e;
-        if (fd < 0) { say("%s has no index yet, mag update gets it", repo_urls.v[i]); free(f); continue; }
+        if (fd < 0) { char *none = fmt("%s.none", f); if (!exists(none)) say("%s has no index yet, mag update gets it", repo_urls.v[i]); free(none); free(f); continue; }
         r = xmalloc(sizeof *r);
         memset(&t, 0, sizeof t);
         in_open(r, fd, 0);
@@ -7213,10 +7221,16 @@ static int cmd_update(void)
         if (kinds[i] == OPENBSD) { bad |= sync_openbsd(i); continue; }
         if (kinds[i] != APK) { bad |= kinds[i] == CRUX ? sync_tree(i) : sync_archive(i); continue; }
         base = repo_base(i); url = fmt("%s/APKINDEX.tar.gz", base); f = index_file(i); tmp = fmt("%s.new", f);
+        char *none = fmt("%s.none", f);
         printf("==> %s\n", url);
+        fflush(stdout);
+        if (not_there(url)) { printf(":: %s has nothing for now, going on without it\n", repo_urls.v[i]); mkparent(none); db_put_file(none, ""); free(none); goto next; }
+        unlink(none);
+        free(none);
         if (download(url, tmp)) { say("could not fetch %s", url); bad = 1; }
         else if (check_signed(tmp)) { say("%s is not signed by a key mag has, not using it", url); unlink(tmp); bad = 1; }
         else rename(tmp, f);
+    next:
         free(base); free(url); free(f); free(tmp);
     }
     load_index();
@@ -10256,9 +10270,14 @@ static void pid1_final(int how)
     w_say("sending all processes the KILL signal");
     kill(-1, SIGKILL);
     reap_for(1000);
+#ifdef __FreeBSD__
+    /* a disk or a server that no longer answers can hold sync and umount forever: then without them */
+    if (!fork()) { struct timespec ts = {60, 0}; nanosleep(&ts, 0); w_say("a file system does not let go, going without it"); w_reboot(how | 0x4 /* RB_NOSYNC */); _exit(1); }
+#endif
     sync();
     umount_all();
-    if (!*R && mount("", "/", "", W_MS_REMOUNT | W_MS_RDONLY, "") < 0) w_say("remount / read-only: %s", strerror(errno));
+    /* busy when an upgrade replaced what still runs, us among it: the kernel's own unmount, after us, is forced */
+    if (!*R && mount("", "/", "", W_MS_REMOUNT | W_MS_RDONLY, "") < 0 && errno != EBUSY) w_say("remount / read-only: %s", strerror(errno));
     sync();
     w_say("%s", how == W_RB_AUTOBOOT ? "rebooting" : how == W_RB_POWEROFF ? "powering off" : "halting");
     w_reboot(how);
@@ -12588,7 +12607,11 @@ __asm__(
 "2:  movw $0x800,%di; pushw %di; call mread; popw %si; incl %ebx\n"
 "3:  cmpl $0x83bd6b9d,(%si); jne 4f; cmpl $0x11dc7f41,4(%si); je mfound\n"
 "4:  decl %ebp; jz mfail; addw $128,%si; cmpw $0xa00,%si; jb 3b; jmp 2b\n"
-"mfound: movl 32(%si),%ebx; movl 40(%si),%ebp; subl %ebx,%ebp; incl %ebp\n"
+/* the partition has room for two; mslot says which is in use, and with Shift held it is the other one */
+"mfound: movb $2,%ah; int $0x16; movl mslot,%ebx; testb $3,%al; jz 9f; xorl $512,%ebx\n"
+"9:  addl 32(%si),%ebx; movl 40(%si),%ebp; subl %ebx,%ebp; jnc mread1\n"
+"   movl 32(%si),%ebx; movl 40(%si),%ebp; subl %ebx,%ebp\n"
+"mread1: incl %ebp\n"
 "   cmpl $768,%ebp; jbe 5f; movl $768,%ebp\n"               /* up to 0x67c00 */
 "5:  movw $0x7c0,%ax\n"
 "6:  movw %ax,%es; pushw %ax; xorw %di,%di; call mreades; popw %ax; addw $32,%ax; incl %ebx; decl %ebp; jnz 6b\n"
@@ -12600,6 +12623,7 @@ __asm__(
 "7:  lodsb; testb %al,%al; jz 8f; movw $7,%bx; movb $0x0e,%ah; int $0x10; jmp 7b\n"
 "8:  hlt; jmp 8b\n"
 "mmsg: .asciz \"mag-boot: this disk has no boot partition\"\n"
+".org 432\nmslot: .long 0\n"
 
 ".section .start,\"awx\"\n.code16\n.globl start16\n"
 "start16: cli; xorw %ax,%ax; movw %ax,%ds; movw %ax,%es; movw %ax,%ss; movw $0x7000,%sp; cld\n"
