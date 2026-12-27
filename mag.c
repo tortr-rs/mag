@@ -2843,9 +2843,11 @@ static int cmp_owner(const void *a, const void *b) { return strcmp(((const struc
 
 static void load_owners(void)
 {
-    struct list all = db_all();
+    static struct list all;
     int i, j;
-    nowners = 0;
+    while (nowners) free(owners[--nowners].path);
+    list_free(&all);
+    all = db_all();
     for (i = 0; i < all.n; i++) {
         struct list f = db_read(all.v[i], "files");
         for (j = 0; j < f.n; j++) {
