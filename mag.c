@@ -6883,7 +6883,12 @@ static void plan(struct pkg *p, struct list *order, struct list *stack)
     if (k == OPENBSD) obsd_deps(p);
     if (port && k != AUR) { plan_tool("build-base", order, stack); plan_tool("pkgconf", order, stack); plan_tool("bash", order, stack); }
     if (tree) { plan_tool("tar", order, stack); plan_tool("xz", order, stack); }
-    if (k == AUR) { plan_tool("base-devel", order, stack); plan_tool("git", order, stack); }
+    if (k == AUR) {
+        static const char *const pack[] = { "pacman", "fakeroot", "binutils", "file", "gzip", "util-linux" };    /* what makepkg runs */
+        size_t l = strlen(p->name);
+        if (l > 4 && !strcmp(p->name + l - 4, "-bin")) for (i = 0; i < 6; i++) plan_tool(pack[i], order, stack);     /* built already: no compiler */
+        else { plan_tool("base-devel", order, stack); plan_tool("git", order, stack); }
+    }
     all = fmt("%s %s", p->deps ? p->deps : "", p->mdeps ? p->mdeps : "");
     w = words(all);
     free(all);
@@ -7771,8 +7776,9 @@ static void fam_own(const char *r, const char *name, const char *text, int keep)
     free(f); free(t); free(n); free(o); free(sh);
 }
 
-/* a link in /usr/local/bin for the programs of what was asked for by name. the ones whose program is gone go, and so
- * do the scripts mag made there before */
+/* a link in /usr/local/bin for the programs of what was asked for by name, and one to its .desktop file for the menus.
+ * the ones whose program is gone go, and so do the scripts mag made there before */
+#define APPS "/usr/local/share/applications"
 static void fam_links(void)
 {
     struct list f = families(), all;
@@ -7799,6 +7805,17 @@ static void fam_links(void)
         }
         closedir(d);
     }
+    if ((d = opendir(APPS))) {
+        while ((e = readdir(d))) {
+            char *l = fmt(APPS "/%s", e->d_name), buf[512];
+            struct stat st;
+            ssize_t n = readlink(l, buf, sizeof buf - 1);
+            buf[n > 0 ? n : 0] = 0;
+            if (!strncmp(buf, "/compat/", 8) && lstat(buf, &st) < 0) unlink(l);
+            free(l);
+        }
+        closedir(d);
+    }
     for (i = 0; i < f.n; i++) {
         char *r = fmt("/compat/%s", f.v[i]);
         fam_own(r, "bwrap", bwrap_sh, 0);
@@ -7816,6 +7833,12 @@ static void fam_links(void)
                 char *full, *l;
                 struct stat st;
                 int bin = 0, x;
+                if (b && strlen(b) > 9 && !strcmp(b + strlen(b) - 8, ".desktop") && b - p == 22 && !strncmp(p, "usr/share/applications", 22)) {
+                    full = fmt("%s/%s", r, p); l = fmt(APPS "%s", b);
+                    if (exists(full)) symlink(full, l);      /* the system's own stays */
+                    free(full); free(l);
+                    continue;
+                }
                 for (x = 0; b && x < 8; x++) bin |= strlen(fam_dirs[x]) == (size_t)(b - p) && !strncmp(p, fam_dirs[x], b - p);
                 if (!bin || on_path(b + 1)) continue;
                 full = fmt("%s/%s", r, p);
