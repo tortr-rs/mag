@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # builds mag for Noel with clang and lld, on c.h:
 #   ./build.sh          mag for amd64          ./build.sh i386    mag for i386 (the T60)
 #   ./build.sh efi      BOOTX64.EFI and BOOTIA32.EFI, mag-boot (mag.c -DMAG_EFI)

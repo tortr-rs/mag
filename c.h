@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later
+ * Copyright (c) 2026 The Chamesle Project */
 /* c.h: the whole libc of Chamesle Source Linux, in one file. x86-64 and i386 Linux.
  * this copy lives in rifle and has grown: directories, links, users and groups, the errno messages, a real
  * malloc, strftime, setenv. what rifle added is marked [rifle]. nothing the original had was taken out.

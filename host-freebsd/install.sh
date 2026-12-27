@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # put Chamesle's parts on a running FreeBSD install, as root: mag and winchester as init, rifle's tools first in PATH.
 # /bin, /sbin and /etc/rc stay, and so does /sbin/init: nothing boots differently until init_path says so.
 # usage: install.sh MAG RIFLE

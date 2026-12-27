@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # tell mag about the packages FreeBSD's pkg installed: name, version, dependencies, files. Nothing is installed,
 # removed or changed outside mag's database, and pkg's own stays as it is. What mag already has is left alone.
 # usage: adopt-pkg.sh [ROOT]     writes ROOT/var/lib/mag

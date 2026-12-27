@@ -1,7 +1,7 @@
 mag
 ===
 
-Chamesle's system management in one C file: packages, services, the init (winchester) and the boot loader (mag-boot).
+The system management of [Chamesle GNU/Noel](https://chamesle.org) in one C file: packages, services, the init (winchester) and the boot loader (mag-boot).
 It installs prebuilt packages from apk and pacman repos, FreeBSD's and more: it reads their signed index, works out what a package needs, checks every download against the index and its signature, and puts
 the files in place. gzip, zstd, tar, rsa, ed25519, OpenPGP and plain http are in mag itself; for https it runs a
 download command (curl, else wget, else ftp).
@@ -30,7 +30,7 @@ the helpers in the tree's `common/`, as xbps-src runs it, and its sources are ch
 An exheres is run on a small exheres-0 in mag, with the tree's exlibs. Neither tree is signed, and exheres have no
 checksums for their sources.
 
-pacman repos are read as they are: `pacman https://geo.mirror.pkgbuild.com/extra/os` (the url above the arch
+pacman repos are read as they are: `pacman https://repo.parabola.nu/extra/os` (the url above the arch
 directory). mag reads the database, checks a package against its sha256 there and its OpenPGP signature (RSA or
 ed25519) with the keyrings in `/usr/share/pacman/keyrings` and any `*.gpg` in `/etc/mag/keys`, runs its
 `.INSTALL` and, after the run, the hooks in `/usr/share/libalpm/hooks` as pacman does. A name in two pacman repos
@@ -64,7 +64,7 @@ On Noel every other system's packages keep their files in `/compat/NAME`, with t
 one with an `etc/mag/repos` is a system mag keeps along with / itself. Their programs run side by side with the rest
 and see the real /, /home and /tmp; Noel gives each its own system's libraries by where it lives.
 
-    mag install arch:htop        from /compat/arch's repos, with its dependencies; htop gets a link in /usr/local/bin
+    mag install parabola:htop    from /compat/parabola's repos, with its dependencies; htop gets a link in /usr/local/bin
     mag mounts                   mounts the /proc, /sys and /dev they need (winchester does at boot)
 
 `mag update`, `upgrade`, `search` and `list` go through all of them.
@@ -136,8 +136,14 @@ whatever the initramfs left, and an OpenRC script's helpers (`mountinfo`, `fstab
 `WINCHESTER_ROOT` puts every path under a directory, `WINCHESTER_SOCK` moves the control socket
 (`/run/winchester.sock`), `WINCHESTER_SH` is the shell for OpenRC scripts.
 
+Licence
+-------
+
+GPL 3 or later, in [LICENSE](LICENSE). c.h, the C library it is built on, is LGPL 3 or later, in [COPYING.LESSER](COPYING.LESSER).
+Copyright (c) 2026 The Chamesle Project.
+
 Name and logo
 -------------
 
-The code is free to use, change and share under its license. The Chamesle name, the layered C logo and Taupi
+The code is free to use, change and share under its licence. The Chamesle name, the layered C logo and Taupi
 stand for the Chamesle Project: please give your own version its own name and logo.

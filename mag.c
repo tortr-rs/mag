@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 The Chamesle Project */
 /* mag: the package manager, one C file on c.h. it installs prebuilt packages from apk repos, and builds
  * CRUX ports: the repos are listed in /etc/mag/repos, their keys are in /etc/mag/keys. it does its own gzip,
  * tar, rsa and ed25519, so all it needs from the system is a download command, and bash for ports */
@@ -4820,8 +4822,8 @@ static int bsd_unpack(const struct pkg *p, const char *file, const char *stage, 
     struct tar t;
     int fd, ok = -1, i;
     memset(ctl, 0, sizeof *ctl);
-    if (own == DFLY && !strcmp(p->name, "dragonfly-base")) {    /* the system's tar reads a disc as it is */
-        char *av[] = { "/bin/sh", "-c", "tar -xpf \"$0\" -C \"$1\" --exclude './boot' --exclude boot --exclude 'usr/share/man' --exclude 'usr/share/doc' "
+    if (own == DFLY && !strcmp(p->name, "dragonfly-base")) {    /* bsdtar reads a disc as it is, GNU's tar does not */
+        char *av[] = { "/bin/sh", "-c", "exec $(command -v bsdtar || echo tar) -xpf \"$0\" -C \"$1\" --exclude './boot' --exclude boot --exclude 'usr/share/man' --exclude 'usr/share/doc' "
             "--exclude 'usr/share/examples' --exclude 'usr/local' --exclude 'usr/src' --exclude 'usr/games' --exclude 'usr/lib/profile' --exclude dev --exclude var --exclude tmp "
             "--exclude root --exclude home --exclude proc --exclude mnt --exclude 'README*' --exclude 'index*' --exclude 'autorun*' --exclude 'usr/include' --exclude sys --exclude build --exclude 'boot.catalog' --exclude 'dflybsd.ico' --exclude etc.hdd", (char *)file, (char *)stage, NULL };
         rmtree(stage);
@@ -7483,7 +7485,7 @@ static void usage(void)
          "  -y  do not ask before installing or removing\n"
          "\n"
          "on Noel mag works on / itself, and Linux distributions have a root each: with repos in /compat/NAME/etc/mag/repos,\n"
-         "mag install NAME:PKG installs there (arch:htop) and mag run NAME PROGRAM runs what has no link in /usr/local/bin\n"
+         "mag install NAME:PKG installs there (parabola:htop) and mag run NAME PROGRAM runs what has no link in /usr/local/bin\n"
          "/etc/mag/repos has one repo url a line, /etc/mag/keys the public keys they are signed with, /etc/mag/arch\n"
          "which builds to get (written on the first install, the machine's own if it is not there). A line \"crux URL\" is a\n"
          "CRUX port tree, like crux https://crux.nu/ports/crux-3.8/opt; its key, opt.pub, goes in /etc/mag/keys too.\n"
@@ -7491,7 +7493,7 @@ static void usage(void)
          "Exherbo's exheres; those two come whole as a tarball on mag update and are not signed. What a\n"
          "repo has built wins over a port, mag build takes the port. Ports build with bash and the CFLAGS, CXXFLAGS and\n"
          "MAKEFLAGS of /etc/mag/build.conf, if it is there.\n"
-         "\"pacman URL\" is a pacman repo like Artix's and Arch's, pacman https://geo.mirror.pkgbuild.com/extra/os: its\n"
+         "\"pacman URL\" is a pacman repo like Parabola's, pacman https://repo.parabola.nu/extra/os: its\n"
          "packages are checked against the OpenPGP keyrings in /etc/mag/keys (*.gpg) and /usr/share/pacman/keyrings, and the\n"
          "hooks in /usr/share/libalpm/hooks run after them. A name in two pacman repos comes from the first one, as in pacman.\n"
          "\"aur https://aur.archlinux.org\" is the AUR: a PKGBUILD is built by makepkg as nobody in /var/cache/mag/aur.\n"

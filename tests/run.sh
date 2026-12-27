@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # builds a fake repo with local tarballs and goes through install, upgrade, remove and the rest in a scratch root.
 # needs curl (for file:// urls), tar and the rifle tools in PATH
 cd "$(dirname "$0")/.."

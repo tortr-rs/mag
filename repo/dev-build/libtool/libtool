@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # libtool: compile, link and install shared and static libraries, for the Makefiles of pkgsrc
 # libtool [--tag=TAG] --mode=compile|link|install|finish|clean|uninstall|execute COMMAND...
 

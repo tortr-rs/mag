@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 The Chamesle Project */
 /* mag-boot's file systems, on a disk image: cc -o boot tests/boot.c; ./boot IMAGE [PATH...]
  * finds Chamesle's partition as the loader does, and writes each PATH to standard output, or lists it */
 #define MAG_BOOTTEST

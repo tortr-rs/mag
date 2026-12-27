@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # winchester's tests (winchester is mag called as winchester, svc or init): a scratch root with services in all four formats, a supervisor started with --standalone
 # on it, and checks of what it does. nothing outside the scratch root is touched. ./tests/run.sh [-v]
 cd "$(dirname "$0")/.." || exit 1

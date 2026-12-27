@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 The Chamesle Project */
 /* efi.h: the parts of UEFI mag's boot loader uses (UEFI 2.x). No EDK2, no gnu-efi.
  * Built with clang --target=x86_64-unknown-windows (or i686): the Microsoft calling
  * convention there is UEFI's, so EFIAPI is empty. */
