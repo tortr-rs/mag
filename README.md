@@ -79,7 +79,7 @@ mag-boot
 `./build.sh efi` and `./build.sh bios` make mag-boot from the same file: Chamesle's boot loader. It finds the partition
 with /boot/noel/kernel on it (UFS, ext4 or ZFS), reads /boot/device.hints and /boot/loader.conf there, puts the kernel, its
 modules and the processor's microcode in memory and starts Noel. On UEFI that is a grey screen with the C and a turning
-wheel; any key brings the disks to start from, with single user mode, a prompt, the other kernels in /boot, safe graphics
+wheel, and Noel keeps that picture until the desktop or the login is there; any key brings the disks to start from, with single user mode, a prompt, the other kernels in /boot, safe graphics
 and a verbose start below them, and T the same as a text menu. A BIOS machine has the text menu.
 
 winchester
@@ -123,7 +123,7 @@ gets TERM and KILL, the disks are unmounted and / goes read-only. With nothing c
 line, it gives a shell on the console. Called as `init` when it is not PID 1, it only takes `init 0` and `init 6`.
 
 The mag package brings `/usr/bin/winchester` and `/usr/bin/svc`; `/sbin/init` is mag with the winchester-init package,
-which the Chamesle ISO and new installs have. It replaces the package that owned `/sbin/init` (apk's `replaces`: that
+which the Linux Chamesle had; on Chamesle 1 winchester is the init from the start. It replaces the package that owned `/sbin/init` (apk's `replaces`: that
 one's upgrades leave the file alone), remembers the old init and puts it back when it is removed, and brings the boot
 and shutdown hooks, con on the consoles and `winchester-adopt`, which chambers what OpenRC's runlevels start.
 `init=/usr/bin/winchester` on the kernel line tries it for one boot. As PID 1 it gives every service the usual `PATH`,
