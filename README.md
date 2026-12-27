@@ -135,3 +135,9 @@ whatever the initramfs left, and an OpenRC script's helpers (`mountinfo`, `fstab
 
 `WINCHESTER_ROOT` puts every path under a directory, `WINCHESTER_SOCK` moves the control socket
 (`/run/winchester.sock`), `WINCHESTER_SH` is the shell for OpenRC scripts.
+
+Name and logo
+-------------
+
+The code is free to use, change and share under its license. The Chamesle name, the layered C logo and Taupi
+stand for the Chamesle Project: please give your own version its own name and logo.
