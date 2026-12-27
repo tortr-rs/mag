@@ -2081,11 +2081,11 @@ static char *tree_dir(int i)
 
 static const char *downloader(void)
 {
-    static const char *cmds[][2] = { { "curl", "curl -fsSL --retry 3 --retry-all-errors -o" }, { "wget", "wget -q -O" }, { "ftp", "ftp -o" } };
+    static const char *cmds[][2] = { { "curl", "curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --retry 3 --retry-all-errors -o" }, { "wget", "wget -q -O" }, { "ftp", "ftp -o" } };
     const char *env = getenv("MAG_FETCH"), *pa = getenv("PATH");
     int i;
     if (env) return env;
-    if (!access("/etc/ssl/cert.pem", R_OK)) cmds[0][1] = "curl -fsSL --retry 3 --retry-all-errors --cacert /etc/ssl/cert.pem --capath /etc/ssl -o";
+    if (!access("/etc/ssl/cert.pem", R_OK)) cmds[0][1] = "curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --retry 3 --retry-all-errors --cacert /etc/ssl/cert.pem --capath /etc/ssl -o";
     for (i = 0; i < 3; i++) {
         char *p = xstrdup(pa ? pa : "/usr/bin:/bin"), *d = p, *e;
         for (; d; d = e) {
@@ -2100,7 +2100,7 @@ static const char *downloader(void)
         }
         free(p);
     }
-    return "curl -fsSL --retry 3 --retry-all-errors -o";
+    return "curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --retry 3 --retry-all-errors -o";
 }
 
 static int fetch_ext(const char *url, const char *file)
