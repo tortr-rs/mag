@@ -77,9 +77,10 @@ mag-boot
 --------
 
 `./build.sh efi` and `./build.sh bios` make mag-boot from the same file: Chamesle's boot loader. It finds the partition
-with /boot/noel/kernel on it (UFS, ext4 or ZFS), reads /boot/device.hints and /boot/loader.conf there, shows the menu, puts
-the kernel, its modules and the processor's microcode in memory and starts Noel. The menu has single user mode, a prompt,
-the other kernels in /boot, safe graphics and a verbose start.
+with /boot/noel/kernel on it (UFS, ext4 or ZFS), reads /boot/device.hints and /boot/loader.conf there, puts the kernel, its
+modules and the processor's microcode in memory and starts Noel. On UEFI that is a grey screen with the C and a turning
+wheel; any key brings the disks to start from, with single user mode, a prompt, the other kernels in /boot, safe graphics
+and a verbose start below them, and T the same as a text menu. A BIOS machine has the text menu.
 
 winchester
 ----------

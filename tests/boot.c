@@ -18,6 +18,7 @@ static void chain(struct bentry *e) { (void)e; }
 static void machine_env(void) {}
 static void reboot(int o) { exit(o); }
 static void logo(void) {}
+static void trace(const char *s, const char *t) { (void)s; (void)t; }
 static u64 stage_alloc(u64 n) { stage = aligned_alloc(0x200000, up(n, 0x200000)); return n; }
 static int machine_md(struct bfile *k) { (void)k; return 0; }
 static u8 *machine_big(u8 *q, u8 *b) { (void)b; return q; }

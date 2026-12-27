@@ -10718,6 +10718,15 @@ static void cls(void);
 static void color(int sel);
 static void trace(const char *s, const char *t);   /* how far it got, for the next system to read */
 enum { K_UP = 256, K_DOWN };
+#ifdef MAG_EFI
+static void tick(void);                 /* the picture's wheel */
+static void text(void);                 /* from the picture to letters */
+static int picture(long left);          /* 0: there is none here, or letters are wanted */
+#else
+#define tick()
+#define text()
+#define picture(left) 0
+#endif
 
 #define B_MAXDISK 16
 static struct disk disks[B_MAXDISK];
@@ -10770,6 +10779,7 @@ static int dread(struct part *p, u64 off, u64 len, void *buf)
     off += p->at;
     if (!bounce && !(bounce = balloc(BOUNCE))) return -1;
     while (len) {
+        tick();
         u32 skip = (u32)off & (ss - 1), n;
         if (skip || len < ss || (size_t)b & 4095) {
             u32 secs;
@@ -11935,7 +11945,7 @@ static void safe_graphics(void)     /* the gpu service reads the variable; these
 }
 
 /* comes back only when it could not */
-static void fail(const char *s, const char *t) { put("mag-boot: "); put(s); put(t); put("\n"); trace(s, t); }
+static void fail(const char *s, const char *t) { text(); put("mag-boot: "); put(s); put(t); put("\n"); trace(s, t); }
 
 static void start(void)
 {
@@ -12104,6 +12114,7 @@ static void menu(void)
     const char *d = env_get("autoboot_delay"), *t;
     long left = d ? (b_low(*d) == 'n' ? -1 : b_num(d) * 1000L) : 5000;
     int sel = 0, i, k, all;
+    if (picture(d ? left : 2000)) left = -1;
     if (left == 0 && getkey(300) != 0) left = -1;
     if (left == 0) start();
     for (;;) {
@@ -12268,10 +12279,13 @@ static EFI_SYSTEM_TABLE *ST;
 static EFI_BOOT_SERVICES *BS;
 static EFI_HANDLE self, espdev;
 
+static int pic;         /* the picture is on the screen, put() says nothing */
+
 static void put(const char *s)
 {
     CHAR16 buf[130];
     int n = 0;
+    if (pic) return;
     for (; *s; s++) {
         if (*s == '\n') buf[n++] = '\r';
         buf[n++] = (u8)*s;
@@ -12287,8 +12301,8 @@ static int getkey(long ms)
     for (;;) {
         if (ST->ConIn->ReadKeyStroke(ST->ConIn, &k) == EFI_SUCCESS) {
             if (k.UnicodeChar) return k.UnicodeChar < 128 ? k.UnicodeChar : '?';
-            if (k.ScanCode == SCAN_UP) return K_UP;
-            if (k.ScanCode == SCAN_DOWN) return K_DOWN;
+            if (k.ScanCode == SCAN_UP || k.ScanCode == SCAN_LEFT) return K_UP;
+            if (k.ScanCode == SCAN_DOWN || k.ScanCode == SCAN_RIGHT) return K_DOWN;
             if (k.ScanCode == SCAN_ESC) return 27;
             continue;
         }
@@ -12366,39 +12380,286 @@ static void find_disks(void)
     }
 }
 
-/* the C on the right, as the vector logo has it: three rings cut open, three bars each side of the middle, a quarter turn clockwise */
-static void logo(void)
+/* ---- the picture: a grey screen, the C, a wheel that turns while it loads, and the disks to choose from ---- */
+
+#define GREY 0xdadada
+#define DARK 0x6e7278
+#define INK 0x3c3f44
+
+static EFI_GRAPHICS_OUTPUT *gop;
+static int sw, sh, big, dsize, dsel, phase;     /* the screen, 2 on a dense one; for the shapes: their size, chosen, the wheel */
+static u64 beat, last;                          /* a twelfth of a second, in cycles */
+
+/* 0 to 2, the ring of the C at a point of 0 to 1330 each way, or -1: three rings cut open, three bars each side of the
+ * middle, a quarter turn clockwise, as the vector logo has it */
+static int ring(int x, int y)
 {
     static const short r[3][2] = { { 471, 579 }, { 301, 409 }, { 131, 239 } };
-    static const short ends[3][3] = { { 1607, 1585, 0 }, { 1545, 1523, 0 }, { 1538, 1517, 0 } }, low[3][2] = { { 1396, 1375 }, { 1430, 1409 }, { 1464, 1443 } };
-    EFI_GRAPHICS_OUTPUT *g;
-    u32 w, h, size, x, y, x0, y0, *px;
-    int k;
-    if (BS->LocateProtocol(&EFI_GOP_GUID, 0, (void **)&g) != EFI_SUCCESS || !g->Mode || !g->Mode->Info) return;
-    w = g->Mode->Info->HorizontalResolution; h = g->Mode->Info->VerticalResolution;
-    size = (w < h ? w : h) / 3;
-    if (size < 120 || !(px = balloc((u64)size * size * 4))) return;
-    x0 = w - w / 6 - size; y0 = h / 8;
-    for (y = 0; y < size; y++)
-        for (x = 0; x < size; x++) {
-            int sum[3] = { 0 }, s;
-            for (s = 0; s < 4; s++) {       /* four samples a pixel */
-                int X = 300 + (int)((y * 2 + (s >> 1)) * 1330 / (size * 2)), Y = 300 + (int)(((size - 1 - x) * 2 + (s & 1)) * 1330 / (size * 2));
-                int dx = X - 902, dy = Y - 911, d = dx * dx + dy * dy, ay = dy < 0 ? -dy : dy;
-                for (k = 0; k < 3; k++) {
-                    int in = r[k][0], out = r[k][1];
-                    if (dx <= 0 ? d >= in * in && d <= out * out : 0) sum[k]++;
-                    else if (dx > 0 && ay >= in && ay <= out) {
-                        int t = dy < 0 ? out + dy : ay - in;    /* down from the bar's top */
-                        const short *e = dy < 0 ? ends[k] : low[k];
-                        if (X <= e[0] - (e[0] - e[1]) * t / (out - in)) sum[k]++;
-                    }
-                }
-            }
-            px[y * size + x] = (sum[0] * 255 + sum[2] * 59) / 4 << 16 | (sum[0] * 51 + sum[1] * 191 + sum[2] * 91) / 4 << 8 | (sum[0] * 51 + sum[1] * 99 + sum[2] * 255) / 4;
+    static const short ends[3][2] = { { 1607, 1585 }, { 1545, 1523 }, { 1538, 1517 } }, low[3][2] = { { 1396, 1375 }, { 1430, 1409 }, { 1464, 1443 } };
+    int X = 300 + y, Y = 1630 - x, dx = X - 902, dy = Y - 911, d = dx * dx + dy * dy, ay = dy < 0 ? -dy : dy, k;
+    for (k = 0; k < 3; k++) {
+        int in = r[k][0], out = r[k][1];
+        if (dx <= 0) { if (d >= in * in && d <= out * out) return k; }
+        else if (ay >= in && ay <= out) {
+            int t = dy < 0 ? out + dy : ay - in;    /* down from the bar's top */
+            const short *e = dy < 0 ? ends[k] : low[k];
+            if (X <= e[0] - (e[0] - e[1]) * t / (out - in)) return k;
         }
-    g->Blt(g, px, 2, 0, 0, x0, y0, size, size, 0);
-    bfree(px, (u64)size * size * 4);
+    }
+    return -1;
+}
+
+/* a shape gives the colour at a point, in half pixels; four points make a pixel */
+static void draw(u32 (*shape)(int, int), int x0, int y0, int w, int h)
+{
+    u32 *px = balloc((u64)w * h * 4);
+    int x, y, i;
+    if (!px) return;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            u32 r = 0, g = 0, b = 0;
+            for (i = 0; i < 4; i++) {
+                u32 c = shape(x * 2 + (i & 1), y * 2 + (i >> 1));
+                r += c >> 16; g += c >> 8 & 255; b += c & 255;
+            }
+            px[y * w + x] = r / 4 << 16 | g / 4 << 8 | b / 4;
+        }
+    gop->Blt(gop, px, 2, 0, 0, x0, y0, w, h, 0);
+    bfree(px, (u64)w * h * 4);
+}
+
+static void fill(u32 c, int x, int y, int w, int h) { gop->Blt(gop, &c, 0, 0, 0, x, y, w, h, 0); }
+static u32 mix(u32 a, u32 b, int t)     /* t of 256 */
+{
+    u32 c = 0;
+    int i;
+    for (i = 0; i < 24; i += 8) c |= (u32)(((int)(a >> i & 255) * (256 - t) + (int)(b >> i & 255) * t) >> 8) << i;
+    return c;
+}
+
+static u32 s_colour(int x, int y)
+{
+    static const u32 c[] = { 0xff3333, 0x00bf63, 0x3b5bff };
+    int k = ring(x * 665 / dsize, y * 665 / dsize);
+    return k < 0 ? 0 : c[k];
+}
+static u32 s_grey(int x, int y) { return ring(x * 665 / dsize, y * 665 / dsize) < 0 ? GREY : DARK; }
+
+static u32 s_wheel(int x, int y)
+{
+    static const short c[] = { 256, 222, 128, 0, -128, -222, -256, -222, -128, 0, 128, 222 };
+    int i, u, v;
+    x -= dsize; y -= dsize;
+    for (i = 0; i < 12; i++) {
+        u = (x * c[i] + y * c[(i + 9) % 12]) / 256; v = (y * c[i] - x * c[(i + 9) % 12]) / 256;
+        if (u >= dsize * 9 / 20 && u <= dsize * 19 / 20 && v * 11 <= dsize && v * 11 >= -dsize) return mix(INK, GREY, 40 + (phase + 12 - i) % 12 * 17);
+    }
+    return GREY;
+}
+
+static int in_box(int x, int y, int x0, int y0, int x1, int y1, int r)
+{
+    int dx = x < x0 + r ? x0 + r - x : x > x1 - r ? x - x1 + r : 0, dy = y < y0 + r ? y0 + r - y : y > y1 - r ? y - y1 + r : 0;
+    return dx <= r && dy <= r && dx * dx + dy * dy <= r * r;
+}
+
+static u32 s_disk(int x, int y)
+{
+    int k;
+    x = x * 512 / dsize; y = y * 512 / dsize;       /* 0 to 1023 */
+    if (!in_box(x, y, 100, 150, 924, 900, 70)) return GREY;
+    if (!in_box(x, y, 112, 162, 912, 888, 60)) return 0x63676d;
+    if (y > 740) {
+        if ((x - 830) * (x - 830) + (y - 815) * (y - 815) < 500) return 0x2fd06a;
+        return y < 752 ? 0x54585e : mix(0x9b9fa6, 0x74787f, (y - 740) * 256 / 160);
+    }
+    k = x > 332 && x < 692 && y > 260 && y < 620 ? ring((x - 332) * 1330 / 360, (y - 260) * 1330 / 360) : -1;
+    if (k >= 0 && !dsel) return 0x7d828a;
+    return y < 174 ? 0xffffff : mix(0xf7f8f9, 0xb4b8be, (y - 160) * 256 / 580);
+}
+
+static u32 s_arrow(int x, int y)
+{
+    int dx = x - dsize, dy = y - dsize, d = dx * dx + dy * dy, t = y - dsize * 5 / 9, w = dx < 0 ? -dx : dx;
+    if (d > dsize * dsize) return GREY;
+    if (d > dsize * dsize * 7 / 8) return INK;
+    if (t >= 0 && t < dsize * 4 / 9 && w <= t) return 0xffffff;
+    if (t >= dsize * 4 / 9 && t < dsize * 17 / 18 && w < dsize / 6) return 0xffffff;
+    return DARK;
+}
+
+/* beside the menu of letters, in colour */
+static void logo(void)
+{
+    if (!gop && (BS->LocateProtocol(&EFI_GOP_GUID, 0, (void **)&gop) != EFI_SUCCESS || !gop->Mode || !gop->Mode->Info)) { gop = 0; return; }
+    sw = gop->Mode->Info->HorizontalResolution; sh = gop->Mode->Info->VerticalResolution;
+    dsize = (sw < sh ? sw : sh) / 3;
+    if (dsize >= 120) draw(s_colour, sw - sw / 6 - dsize, sh / 8, dsize, dsize);
+}
+
+/* the firmware's letters: written once, and read back from the screen */
+static u8 *face;
+static int cw, ch;
+
+static void letters(void)
+{
+    CHAR16 c[49];
+    u32 *px;
+    int i, k, x, y, x0, y0;
+    if (face || !(px = balloc((u64)sw * sh * 4))) return;
+    cls();
+    ST->ConOut->SetAttribute(ST->ConOut, EFI_BG_BLUE);
+    c[0] = ' '; c[1] = 0; ST->ConOut->OutputString(ST->ConOut, c);
+    gop->Blt(gop, px, 1, 0, 0, 0, 0, sw, sh, 0);
+#define LIT(x, y) (px[(y) * sw + (x)] & 0xffffff)
+    for (i = 0; i < sw * sh && !(px[i] & 0xffffff); i++) {}
+    x0 = i % sw; y0 = i / sw;
+    if (i < sw * sh) {
+        for (cw = 0; x0 + cw < sw && LIT(x0 + cw, y0); cw++) {}
+        for (ch = 0; y0 + ch < sh && LIT(x0, y0 + ch); ch++) {}
+    }
+    if (cw >= 6 && cw <= 32 && ch >= 10 && ch <= 64 && x0 + 48 * cw <= sw && y0 + 2 * ch <= sh && (face = balloc((u64)96 * cw * ch))) {
+        cls();
+        for (k = 0; k < 2; k++) {
+            for (i = 0; i < 48; i++) c[i] = 32 + k * 48 + i < 127 ? 32 + k * 48 + i : ' ';
+            c[48] = 0;
+            ST->ConOut->SetCursorPosition(ST->ConOut, 0, k);
+            ST->ConOut->OutputString(ST->ConOut, c);
+        }
+        gop->Blt(gop, px, 1, 0, 0, 0, 0, sw, sh, 0);
+        for (i = 0; i < 96; i++) for (y = 0; y < ch; y++) for (x = 0; x < cw; x++)
+            face[(i * ch + y) * cw + x] = LIT(x0 + i % 48 * cw + x, y0 + i / 48 * ch + y) != 0;
+    }
+#undef LIT
+    bfree(px, (u64)sw * sh * 4);
+}
+
+static void say(const char *s, int cx, int y0)
+{
+    int n = b_len(s), w = cw * big, h = ch * big, x, y;
+    u32 *px;
+    if (n * w > sw) n = sw / w;
+    if (!n || !(px = balloc((u64)n * w * h * 4))) return;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < n * w; x++) {
+            u8 c = s[x / w];
+            px[y * n * w + x] = c > 32 && c < 127 && face[((c - 32) * ch + y / big) * cw + x % w / big] ? INK : GREY;
+        }
+    x = cx - n * w / 2;
+    if (x < 0) x = 0;
+    if (x + n * w > sw) x = sw - n * w;
+    gop->Blt(gop, px, 2, 0, 0, x, y0, n * w, h, 0);
+    bfree(px, (u64)n * w * h * 4);
+}
+
+static void text(void) { if (pic) { pic = 0; cls(); } }
+
+static void tick(void)
+{
+    u64 now;
+    if (pic != 1 || (now = __builtin_ia32_rdtsc()) - last < beat) return;
+    last = now;
+    phase = (phase + 1) % 12;
+    dsize = 36 * big;
+    draw(s_wheel, (sw - dsize) / 2, sh * 3 / 4 - dsize / 2, dsize, dsize);
+}
+
+static void waiting(void)
+{
+    pic = 1;
+    fill(GREY, 0, 0, sw, sh);
+    dsize = (sw < sh ? sw : sh) / 5;
+    draw(s_grey, (sw - dsize) / 2, sh / 2 - dsize * 2 / 3, dsize, dsize);
+    last = 0;
+    tick();
+}
+
+/* until a key or the time is up */
+static int pause(long ms)
+{
+    int k = 0;
+    for (; ms > 0 && !k; ms -= 40) { tick(); k = getkey(40); }
+    return k;
+}
+
+static const char *onoff(char *b, const char *s, const char *name) { path3(b, 40, s, b_yes(env_get(name)) ? "on" : "off", ""); return b; }
+
+/* the start disks in a row; 0 when the menu of letters is wanted */
+static int choose(void)
+{
+    char a[40], b[40], c[200];
+    int sel = 0, n = 1 + nent, i, k, w = 128 * big, step, x, y;
+    letters();
+    if (!face) return 0;
+    pic = 2;
+    fill(GREY, 0, 0, sw, sh);
+    step = w + w / 2;
+    if (step * n > sw) step = sw / n;
+    if (w > step) w = step;
+    y = sh / 2 - w;
+    for (i = 0; i < n; i++) {
+        dsize = w; dsel = i;
+        x = sw / 2 - step * n / 2 + step * i + step / 2;
+        draw(s_disk, x - w / 2, y, w, w);
+        path3(c, step / (cw * big) < 80 ? step / (cw * big) : 80, i ? ent[i - 1].title : "Chamesle", "", "");
+        say(c, x, y + w + 4 * big);
+    }
+    for (;;) {
+        fill(GREY, 0, y + w + (ch + 12) * big, sw, 48 * big);
+        dsize = 30 * big;
+        draw(s_arrow, sw / 2 - step * n / 2 + step * sel + step / 2 - dsize / 2, y + w + (ch + 16) * big, dsize, dsize);
+        fill(GREY, 0, sh - 5 * ch * big, sw, 4 * ch * big);
+        say("Arrows choose, Enter starts.  S single user   P prompt   T text menu   R restart   O off", sw / 2, sh - 5 * ch * big);
+        path3(c, sizeof c, onoff(a, "G safe graphics: ", "chamesle.safe_graphics"), "   ", onoff(b, "V messages: ", "boot_verbose"));
+        b_cat(c, "   K kernel: ", sizeof c); b_cat(c, kernels.n ? kernels.v[kernels.sel] : "none", sizeof c);
+        say(c, sw / 2, sh - 5 * ch * big / 2 - ch * big);
+        k = getkey(-1);
+        if (k >= 'A' && k <= 'Z') k += 32;
+        if (k == K_UP) sel = sel ? sel - 1 : n - 1;
+        else if (k == K_DOWN) sel = sel + 1 < n ? sel + 1 : 0;
+        else if (k == 'g') flip("chamesle.safe_graphics");
+        else if (k == 'v') flip("boot_verbose");
+        else if (k == 'k') { if (kernels.n) kernels.sel = (kernels.sel + 1) % kernels.n; }
+        else if (k == 'r' || k == 'o') reboot(k == 'o');
+        else if (k == 't' || k == 27) return 0;
+        else if (k == 'p') { text(); prompt(); return choose(); }
+        else if (k == 's' || k == '\r' || k == '\n') {
+            if (sel && k != 's') { chain(&ent[sel - 1]); }
+            else {
+                if (k == 's') env_set("boot_single", "YES");
+                if (k == 's' || b_yes(env_get("boot_verbose"))) text(); else waiting();
+                start();
+                env_unset("boot_single");
+            }
+            text(); put("press a key\n"); getkey(-1);
+            return 0;
+        }
+    }
+}
+
+static int picture(long left)
+{
+    const char *c = env_get("console");
+    u64 t;
+    if (!kernels.n || (c && b_pre(c, "comconsole")) || BS->LocateProtocol(&EFI_GOP_GUID, 0, (void **)&gop) != EFI_SUCCESS || !gop->Mode || !gop->Mode->Info) return 0;
+    sw = gop->Mode->Info->HorizontalResolution; sh = gop->Mode->Info->VerticalResolution;
+    if (sw < 640 || sh < 480) return 0;
+    big = sh >= 1400 ? 2 : 1;
+    ST->ConOut->EnableCursor(ST->ConOut, 0);
+    t = __builtin_ia32_rdtsc(); BS->Stall(20000); beat = (__builtin_ia32_rdtsc() - t) * 4;
+    if (left >= 0) {
+        waiting();
+        if (!pause(left ? left : 300)) {
+            if (b_yes(env_get("boot_verbose"))) text();
+            start();
+            text(); put("press a key\n"); getkey(-1);
+            return 1;
+        }
+    }
+    choose();
+    text();
+    ST->ConOut->EnableCursor(ST->ConOut, 1);
+    return 1;
 }
 
 /* ---- other systems: mag.cfg, and starting what it names ---- */

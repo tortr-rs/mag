@@ -32,6 +32,8 @@ typedef struct { UINT8 b[16]; } EFI_TIME;
 typedef struct { UINT16 ScanCode; CHAR16 UnicodeChar; } EFI_INPUT_KEY;
 #define SCAN_UP 1
 #define SCAN_DOWN 2
+#define SCAN_RIGHT 3
+#define SCAN_LEFT 4
 #define SCAN_ESC 0x17
 
 typedef struct EFI_SIMPLE_TEXT_INPUT {
