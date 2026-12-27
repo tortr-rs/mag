@@ -12024,6 +12024,7 @@ struct bentry { char title[80], path[256], opts[256]; };
 static struct bentry ent[B_MAX];
 static int nent;
 static void chain(struct bentry *e);
+static void start(void);
 static void machine_env(void);          /* acpi.rsdp, smbios */
 static void reboot(int off);
 static void logo(void);
@@ -12101,6 +12102,34 @@ static void prompt(void)
 
 static void flip(const char *name) { if (b_yes(env_get(name))) env_unset(name); else env_set(name, "YES"); }
 
+/* loader.conf's loader_entry_N="Title|name=value": Chamesle again, with that in its environment */
+static void loader_entries(void)
+{
+    char k[] = "loader_entry_1", *v, *p;
+    for (; k[13] <= '4' && nent < B_MAX; k[13]++) {
+        if (!(v = (char *)env_get(k))) continue;
+        for (p = v; *p && *p != '|'; p++) {}
+        if (!*p) continue;
+        b_cpy(ent[nent].title, v, (size_t)(p - v) + 1 < sizeof ent->title ? (size_t)(p - v) + 1 : sizeof ent->title);
+        b_cpy(ent[nent].opts, p + 1, sizeof ent->opts);
+        ent[nent++].path[0] = 0;
+    }
+}
+
+static void go(struct bentry *m)
+{
+    char name[64], *v;
+    if (m->path[0]) { chain(m); return; }
+    b_cpy(name, m->opts, sizeof name);
+    for (v = name; *v && *v != '='; v++) {}
+    if (*v) *v++ = 0;
+    env_set(name, v);
+    start();
+    env_unset(name);
+}
+
+static const char *start_title(const char *s) { const char *t = env_get("loader_start_title"); return t ? t : s; }
+
 static void line(int sel, int me, const char *key, const char *s, const char *t)
 {
     color(sel == me);
@@ -12121,7 +12150,7 @@ static void menu(void)
         cls();
         t = env_get("loader_menu_title");
         put("\n   "); put(t ? t : "Chamesle"); put("\n\n");
-        line(sel, 0, "1", "Start", "");
+        line(sel, 0, "1", start_title("Start"), "");
         line(sel, 1, "2", "Start in single user mode", "");
         line(sel, 2, "3", "mag-boot prompt", "");
         line(sel, 3, "4", "Restart", "");
@@ -12150,7 +12179,7 @@ static void menu(void)
         if (i == 6) { flip("boot_verbose"); continue; }
         put("\n");
         if (i == 2) { prompt(); continue; }
-        if (i >= 7) chain(&ent[i - 7]);
+        if (i >= 7) go(&ent[i - 7]);
         else {
             if (i == 1) env_set("boot_single", "YES");
             start();
@@ -12196,7 +12225,7 @@ static int find_root(void)
 static void run(void)
 {
     if (find_root()) { fail("no disk here has Chamesle on it", ""); if (!nent) { put("press a key to restart\n"); getkey(-1); reboot(0); } }
-    else { read_conf(); machine_env(); }
+    else { read_conf(); loader_entries(); machine_env(); }
     menu();
 }
 
@@ -12601,7 +12630,7 @@ static int choose(void)
         dsize = w; dsel = i;
         x = sw / 2 - step * n / 2 + step * i + step / 2;
         draw(s_disk, x - w / 2, y, w, w);
-        path3(c, step / (cw * big) < 80 ? step / (cw * big) : 80, i ? ent[i - 1].title : "Chamesle", "", "");
+        path3(c, step / (cw * big) < 80 ? step / (cw * big) : 80, i ? ent[i - 1].title : start_title("Chamesle"), "", "");
         say(c, x, y + w + 4 * big);
     }
     for (;;) {
@@ -12624,7 +12653,7 @@ static int choose(void)
         else if (k == 't' || k == 27) return 0;
         else if (k == 'p') { text(); prompt(); return choose(); }
         else if (k == 's' || k == '\r' || k == '\n') {
-            if (sel && k != 's') { chain(&ent[sel - 1]); }
+            if (sel && k != 's') { go(&ent[sel - 1]); }
             else {
                 if (k == 's') env_set("boot_single", "YES");
                 if (k == 's' || b_yes(env_get("boot_verbose"))) text(); else waiting();
