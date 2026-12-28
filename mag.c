@@ -5003,6 +5003,7 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     }
     if (!built) die("%s: makepkg made no package called that", p->name);
     if (pac_extract(p->name, built, stage, ctl)) die("%s: cannot unpack what makepkg made", p->name);
+    for (i = 0; i < 3; i++) { char *f = fmt("%s/%s", dir, (const char *[]){ "src", "build", "out" }[i]); rmtree(f); free(f); }    /* the recipe stays */
     free(built); free(outd); free(top); free(dir); free(tgz); free(url); free(in);
 }
 
