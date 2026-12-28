@@ -10430,6 +10430,9 @@ static int daemon_main(int argc, char **argv, int start_enabled)
 {
     mypid = getpid();
     mypgid = (int)w_getpgid(0);
+    /* the kernel opens nothing for init: 0 to 2 are the console's later, so nothing else may get them */
+    int low; while ((low = socket(AF_UNIX, SOCK_STREAM, 0)) >= 0 && low < 3) ;
+    if (low >= 0) close(low);
     if (pipe2(sigp, O_CLOEXEC | O_NONBLOCK) < 0) { w_say("pipe: %s", strerror(errno)); return 1; }
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal; sa.sa_flags = SA_RESTART | SA_NOCLDSTOP; sigfillset(&sa.sa_mask);
@@ -10450,6 +10453,9 @@ static int daemon_main(int argc, char **argv, int start_enabled)
         sv_free(&l);
     }
     if (start_enabled || pid1) boot_services(rescue);
+#ifdef __FreeBSD__
+    if (pid1 && !rescue) dup2(0, 2);    /* the screen is the login's from here */
+#endif
     if (!pid1) w_say("supervising on %s, pid %d", sockpath, mypid);
     for (;;) {
         w_now = mono();
