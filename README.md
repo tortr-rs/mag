@@ -91,7 +91,7 @@ called as `winchester` or `svc`, or as `mag svc` / `mag winchester`, it is the s
     svc fire sshd            start, with what it needs (alias: start)
     svc cease sshd           stop, and what needs it first (alias: stop)
     svc reload sshd          stop and start again (alias: restart)
-    svc magdump sshd         kill -9 everything of it, no stop scripts, and start it cold
+    svc magdump sshd         kill -9 everything of it, no stop scripts, and start it cold; shot down on screen, in a terminal
     svc chamber sshd         start it at boot (alias: enable): a link in /etc/winchester/enabled
     svc unchamber sshd       (alias: disable)
     svc status [sshd]        svc list, svc logs [-f] sshd, svc show sshd

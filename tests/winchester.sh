@@ -412,6 +412,11 @@ sleep 0.3
 kill -0 "$p1" 2>/dev/null && no "magdump: old process dead" || ok "magdump: old process dead"
 check "magdump: no stop commands, no TERM" "start:sb" "$(events)"
 has "magdump logged" "magdump: killed" "$(cat "$T/var/log/winchester/sb.log")"
+check "magdump: no film without a terminal" "" "$(w magdump sb | grep dead)"
+film=$(TERM=xterm script -q /dev/null sh -c "/bin/stty cols 80; '$W' magdump sb" </dev/null | tr '\r' '\n')
+has "magdump: the film" "sb is dead" "$film"
+check "magdump: the name stands still" "1" "$(echo "$film" | sed -n 's/^\(=--=.* \)sb$/\1/p' | awk '{ print length }' | sort -u | wc -l | tr -d ' ')"
+has "magdump: no film in a narrow terminal" "0" "$(TERM=xterm script -q /dev/null sh -c "/bin/stty cols 20; '$W' magdump sb" </dev/null | grep -c dead)"
 w cease sa >/dev/null
 
 # oneshot, environment, prefixes

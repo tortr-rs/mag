@@ -10551,6 +10551,24 @@ static int talk(const char *line, struct w_buf *out)
     return code;
 }
 
+/* the film of a magdump, once they are dead: the bullet's gap grows, the one behind it shrinks. By torter */
+static void film(int argc, char **argv)
+{
+    struct winsize ws;
+    const char *t = getenv("TERM");
+    if (!isatty(1) || !t || !strcmp(t, "dumb") || ioctl(1, TIOCGWINSZ, &ws)) return;
+    for (int k = 1; k < argc; k++) {
+        int n = 29 + strlen(argv[k]);
+        if (n >= ws.ws_col) continue;
+        for (int i = 0; i < 20; i++) {
+            printf("=--= %*s - %*s %s\r", i, "", 20 - i, "", argv[k]);
+            fflush(stdout);
+            usleep(50000 / (argc - 1));
+        }
+        printf("%*s\r%s is dead\n", n, "", argv[k]);
+    }
+}
+
 static int client(int argc, char **argv)
 {
     struct w_buf line = {0};
@@ -10564,6 +10582,7 @@ static int client(int argc, char **argv)
         fprintf(stderr, "winchester: not running (nothing answers on %s)\n", sockpath);
         return 4;
     }
+    if (!code && !strcmp(argv[0], "magdump")) film(argc, argv);
     if (out.p) fputs(out.p, stdout);
     fflush(stdout);
     free(line.p); free(out.p);
