@@ -4943,12 +4943,34 @@ static void nobody(const char *file, const char *line)
     free(f);
 }
 
+/* $0 is the recipe. a server that says nothing for 20 seconds is dead; what two rounds do not bring comes from the copies
+   that /etc/mag/sources names, a url a line, and the recipe's checksums hold for those too */
+static const char aur_sh[] =
+    "cd \"$0\" && export PKGEXT=.pkg.tar.gz HOME=$PWD BUILDDIR=$PWD/build PKGDEST=$PWD/out SRCDEST=$PWD/src GNUPGHOME=$PWD/.gnupg && mkdir -p out src .gnupg && chmod 700 .gnupg || exit\n"
+    "unset XDG_CONFIG_HOME MAKEPKG_CONF\n"
+    "dead='--connect-timeout 10 --speed-limit 1000 --speed-time 20'\n"
+    "echo 'DLAGENTS=(\"${DLAGENTS[@]/--retry 3 --retry-delay 3/'$dead'}\")' >.makepkg.conf\n"
+    "for k in $(sed -n 's/^[[:space:]]*validpgpkeys = //p' .SRCINFO); do gpg --batch -q --keyserver hkps://keyserver.ubuntu.com --recv-keys \"$k\" || :; done\n"
+    "get() { makepkg --nodeps --noconfirm --noprogressbar --verifysource; }\n"
+    "copy() { curl -qgfL -C - $dead -o \"src/$1.part\" \"$2/$1\" && mv \"src/$1.part\" \"src/$1\"; }\n"
+    "copies() {\n"
+    "    sed -n 's/^[[:space:]]*source[_a-z0-9]* = //p' .SRCINFO | while read -r s; do\n"
+    "        case $s in *::*) f=${s%%::*};; *) f=${s##*/};; esac\n"
+    "        [ -e \"$f\" ] || [ -e \"src/$f\" ] || grep '^http' /etc/mag/sources | while read -r m; do\n"
+    "            echo \"==> $f from $m\"\n"
+    "            copy \"$f\" \"$m\" || { rm -f \"src/$f.part\"; copy \"$f\" \"$m\"; } && break\n"
+    "        done\n"
+    "    done\n"
+    "}\n"
+    "get || get || { [ -f /etc/mag/sources ] && copies; get; } || exit\n"
+    "exec makepkg --nodeps --noconfirm --noprogressbar -f\n";
+
 /* the snapshot of the package base, built by makepkg as nobody inside the root; the package it made goes into stage */
 static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
 {
     const char *base = p->base ? p->base : p->name;
     char *top = fmt("%s/var/cache/mag/aur", root), *dir = fmt("%s/%s", top, base), *tgz = fmt("%s/%s.tar.gz", top, base),
-        *url = fmt("%s/cgit/aur.git/snapshot/%s.tar.gz", repo_urls.v[p->repo], base), *in = fmt("/var/cache/mag/aur/%s", base), *outd, *built = NULL, *sh;
+        *url = fmt("%s/cgit/aur.git/snapshot/%s.tar.gz", repo_urls.v[p->repo], base), *in = fmt("/var/cache/mag/aur/%s", base), *outd, *built = NULL;
     struct list files = { 0 }, dirs = { 0 };
     struct in *r = xmalloc(sizeof *r);
     struct tar t;
@@ -4956,7 +4978,7 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     int fd, i;
     DIR *od;
     struct dirent *e;
-    char *av[] = { "/bin/bash", "-c", NULL, NULL };
+    char *av[] = { "/bin/bash", "-c", (char *)aur_sh, NULL, NULL };
     if (uid < 0) { nobody("passwd", "nobody:x:65534:65534:Kernel Overflow User:/:/usr/bin/nologin\n"); uid = 65534; }
     if (gid < 0) { nobody("group", "nobody:x:65534:\n"); gid = 65534; }
     rmtree(dir);
@@ -4978,16 +5000,11 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     for (i = 0; i < dirs.n; i++) { char *f = fmt("%s/%s", dir, dirs.v[i]); lchown(f, uid, gid); free(f); }
     list_free(&files); list_free(&dirs);
     printf("==> building %s from the AUR in %s\n", p->name, in);
-    sh = fmt("cd '%s' && export PKGEXT=.pkg.tar.gz HOME=$PWD BUILDDIR=$PWD/build PKGDEST=$PWD/out SRCDEST=$PWD/src GNUPGHOME=$PWD/.gnupg && mkdir -p out src .gnupg && chmod 700 .gnupg && "
-        "for k in $(sed -n 's/^[[:space:]]*validpgpkeys = //p' .SRCINFO); do gpg --batch -q --keyserver hkps://keyserver.ubuntu.com --recv-keys \"$k\" || :; done; "
-        "for n in 5 10 20 40; do makepkg --nodeps --noconfirm --noprogressbar --verifysource && break; echo \"==> again in $n seconds, from where it stopped\"; sleep $n; done; "
-        "makepkg --nodeps --noconfirm --noprogressbar -f", in);
-    av[2] = sh;
+    av[3] = in;
     run_uid = uid; run_gid = gid;
     i = run_in_root(av, NULL);
     run_uid = run_gid = -1;
     if (i) die("%s did not build; what makepkg left is in %s", p->name, in);
-    free(sh);
     outd = fmt("%s/out", dir);
     /* NAME-VERSION-RELEASE-ARCH.pkg.tar.*: the version can be newer than the index says, a -git one sets its own */
     if ((od = opendir(outd))) {
@@ -7533,6 +7550,7 @@ static void usage(void)
          "packages are checked against the OpenPGP keyrings in /etc/mag/keys (*.gpg) and /usr/share/pacman/keyrings, and the\n"
          "hooks in /usr/share/libalpm/hooks run after them. A name in two pacman repos comes from the first one, as in pacman.\n"
          "\"aur https://aur.archlinux.org\" is the AUR: a PKGBUILD is built by makepkg as nobody in /var/cache/mag/aur.\n"
+         "/etc/mag/sources there: a url a line where copies of its source files are, for when their own server is gone.\n"
          "\n"
          "Other systems' repos come after ours and never stand in for a dependency:\n"
          "  deb URL SUITE COMPONENT...  Debian or Ubuntu, like deb https://deb.debian.org/debian trixie main; Release is\n"
