@@ -10176,7 +10176,7 @@ static void noel_boot(void)
     static const char *hard[][2] = {
         { "security.bsd.see_other_uids", "0" }, { "security.bsd.see_other_gids", "0" },
         { "security.bsd.see_jail_proc", "0" }, { "security.bsd.unprivileged_read_msgbuf", "0" },
-        { "security.bsd.unprivileged_proc_debug", "0" }, { "security.bsd.hardlink_check_uid", "1" },
+        { "security.bsd.hardlink_check_uid", "1" },
         { "security.bsd.hardlink_check_gid", "1" }, { "kern.randompid", "1" }, { 0, 0 } };
     struct stat st;
     long r;
