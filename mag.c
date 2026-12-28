@@ -3172,6 +3172,8 @@ static char **hook_argv(const char *s)
     return av;
 }
 
+static long run_uid = -1, run_gid = -1;     /* who run_in_root is, when not root */
+
 /* runs av inside the root, the lines of in on its standard input */
 static int run_in_root(char **av, const struct list *in)
 {
@@ -3184,6 +3186,10 @@ static int run_in_root(char **av, const struct list *in)
         if (in) { dup2(fd[0], 0); close(fd[0]); close(fd[1]); }
         /* in the root's / like pacman: glibc's hook is ldconfig -r . */
         if ((*root && chroot(root) < 0) || chdir("/") < 0) { fprintf(stderr, "%s: chroot %s: %s\n", prog, root, strerror(errno)); _exit(126); }
+        if (run_uid >= 0) {
+            gid_t g = run_gid;
+            if (setgroups(1, &g) < 0 || setresgid(g, g, g) < 0 || setresuid(run_uid, run_uid, run_uid) < 0) { fprintf(stderr, "%s: cannot stop being root: %s\n", prog, strerror(errno)); _exit(126); }
+        }
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
         execvp(av[0], av);
         fprintf(stderr, "%s: %s: %s\n", prog, av[0], strerror(errno));
@@ -4925,6 +4931,16 @@ out:
     return bad;
 }
 
+/* systemd-sysusers makes Arch's nobody, and there may be no systemd */
+static void nobody(const char *file, const char *line)
+{
+    char *f = fmt("%s/etc/%s", root, file);
+    int fd = open(f, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0 || write(fd, line, strlen(line)) != (ssize_t)strlen(line)) die("cannot write %s", f);
+    close(fd);
+    free(f);
+}
+
 /* the snapshot of the package base, built by makepkg as nobody inside the root; the package it made goes into stage */
 static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
 {
@@ -4938,8 +4954,9 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     int fd, i;
     DIR *od;
     struct dirent *e;
-    char *av[] = { "/usr/bin/setpriv", "--reuid=nobody", "--regid=nobody", "--clear-groups", "/bin/bash", "-c", NULL, NULL };
-    if (uid < 0 || gid < 0) die("%s: there is no nobody here to build as", p->name);
+    char *av[] = { "/bin/bash", "-c", NULL, NULL };
+    if (uid < 0) { nobody("passwd", "nobody:x:65534:65534:Kernel Overflow User:/:/usr/bin/nologin\n"); uid = 65534; }
+    if (gid < 0) { nobody("group", "nobody:x:65534:\n"); gid = 65534; }
     rmtree(dir);
     mkpath(top, 0755);
     printf("==> %s\n", url);
@@ -4959,11 +4976,14 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     for (i = 0; i < dirs.n; i++) { char *f = fmt("%s/%s", dir, dirs.v[i]); lchown(f, uid, gid); free(f); }
     list_free(&files); list_free(&dirs);
     printf("==> building %s from the AUR in %s\n", p->name, in);
-    sh = fmt("cd '%s' && export HOME=$PWD BUILDDIR=$PWD/build PKGDEST=$PWD/out SRCDEST=$PWD/src GNUPGHOME=$PWD/.gnupg && mkdir -p out src .gnupg && chmod 700 .gnupg && "
+    sh = fmt("cd '%s' && export PKGEXT=.pkg.tar HOME=$PWD BUILDDIR=$PWD/build PKGDEST=$PWD/out SRCDEST=$PWD/src GNUPGHOME=$PWD/.gnupg && mkdir -p out src .gnupg && chmod 700 .gnupg && "
         "for k in $(sed -n 's/^[[:space:]]*validpgpkeys = //p' .SRCINFO); do gpg --batch -q --keyserver hkps://keyserver.ubuntu.com --recv-keys \"$k\" || :; done; "
         "makepkg --nodeps --noconfirm --noprogressbar -f", in);
-    av[6] = sh;
-    if (run_in_root(av, NULL)) die("%s did not build; what makepkg left is in %s", p->name, in);
+    av[2] = sh;
+    run_uid = uid; run_gid = gid;
+    i = run_in_root(av, NULL);
+    run_uid = run_gid = -1;
+    if (i) die("%s did not build; what makepkg left is in %s", p->name, in);
     free(sh);
     outd = fmt("%s/out", dir);
     /* NAME-VERSION-RELEASE-ARCH.pkg.tar.*: the version can be newer than the index says, a -git one sets its own */
@@ -6637,7 +6657,10 @@ static void install_one(struct pkg *p, int explicit, const struct list *planned)
     for (i = 0; i < 2; i++) { free(ids[i].name); ids[i].name = NULL; }
     if (port) {
         memset(&ctl, 0, sizeof ctl);
-        if (kinds[p->repo] == AUR) build_aur(p, stage, &ctl);
+        if (kinds[p->repo] == AUR) {
+            after_run();        /* what it builds with came just now, and its certificates and users are made by hooks */
+            build_aur(p, stage, &ctl);
+        }
         else if (kinds[p->repo] == CRUX) build_port(p, stage); else build_tree(p, stage);
     } else {
         if (!exists(file)) fetch_pkg(p, file);
@@ -6884,9 +6907,9 @@ static void plan(struct pkg *p, struct list *order, struct list *stack)
     if (port && k != AUR) { plan_tool("build-base", order, stack); plan_tool("pkgconf", order, stack); plan_tool("bash", order, stack); }
     if (tree) { plan_tool("tar", order, stack); plan_tool("xz", order, stack); }
     if (k == AUR) {
-        static const char *const pack[] = { "pacman", "fakeroot", "binutils", "file", "gzip", "util-linux" };    /* what makepkg runs */
+        static const char *const pack[] = { "pacman", "fakeroot", "binutils", "file", "gzip" };    /* what makepkg runs */
         size_t l = strlen(p->name);
-        if (l > 4 && !strcmp(p->name + l - 4, "-bin")) for (i = 0; i < 6; i++) plan_tool(pack[i], order, stack);     /* built already: no compiler */
+        if (l > 4 && !strcmp(p->name + l - 4, "-bin")) for (i = 0; i < 5; i++) plan_tool(pack[i], order, stack);     /* built already: no compiler */
         else { plan_tool("base-devel", order, stack); plan_tool("git", order, stack); }
     }
     all = fmt("%s %s", p->deps ? p->deps : "", p->mdeps ? p->mdeps : "");
@@ -7600,6 +7623,7 @@ static int fam_mounts(void)
         "m $r/dev || { mount -t devfs devfs $r/dev; devfs -m $r/dev ruleset 10 2>/dev/null && devfs -m $r/dev rule applyset; }\n"
         "case $1 in openbsd|netbsd|dragonfly) kldload -nq bsdpers;; *)\n"
         "    m $r/proc || mount -t linprocfs linprocfs $r/proc\n"
+        "    m $r/dev/fd || mount -t fdescfs -o linrdlnk fdescfs $r/dev/fd\n"     /* bash's <(...), all over makepkg */
         "    m $r/sys || mount -t linsysfs linsysfs $r/sys\n"
         "    [ ! -d /dev/shm ] || m /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm\n"
         "    [ -d $(sysctl -n compat.linux.emul_path)/usr/lib ] || [ ! -d $r/usr/lib ] || sysctl compat.linux.emul_path=$r >/dev/null;; esac\n"
