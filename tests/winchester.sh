@@ -88,7 +88,7 @@ EOF
 # an override in /etc wins over /usr/lib
 cat >"$T/usr/lib/systemd/system/sa.service" <<EOF
 [Service]
-ExecStart=/bin/false
+ExecStart=/usr/bin/false
 EOF
 cat >"$T/etc/systemd/system/oneshot.service" <<EOF
 [Service]
@@ -97,7 +97,7 @@ RemainAfterExit=yes
 Environment="GREETING=hello there" PLAIN=yes
 EnvironmentFile=-$T/missing.env
 EnvironmentFile=$T/one.env
-ExecStartPre=-/bin/false
+ExecStartPre=-/usr/bin/false
 ExecStart=/bin/sh -c 'echo "oneshot:\$GREETING:\$PLAIN:\$FROMFILE" >>"\$T/ev"'
 ExecStart=/bin/sh -c 'echo "oneshot:second" >>"\$T/ev"'
 ExecStop=/bin/sh -c 'echo "oneshot:stop" >>"\$T/ev"'
@@ -105,7 +105,7 @@ EOF
 echo 'FROMFILE="from file"' >"$T/one.env"
 cat >"$T/etc/systemd/system/badpre.service" <<EOF
 [Service]
-ExecStartPre=/bin/false
+ExecStartPre=/usr/bin/false
 ExecStart=$S badpre
 EOF
 cat >"$T/etc/systemd/system/split.service" <<EOF
