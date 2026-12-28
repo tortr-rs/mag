@@ -4980,6 +4980,7 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     printf("==> building %s from the AUR in %s\n", p->name, in);
     sh = fmt("cd '%s' && export PKGEXT=.pkg.tar.gz HOME=$PWD BUILDDIR=$PWD/build PKGDEST=$PWD/out SRCDEST=$PWD/src GNUPGHOME=$PWD/.gnupg && mkdir -p out src .gnupg && chmod 700 .gnupg && "
         "for k in $(sed -n 's/^[[:space:]]*validpgpkeys = //p' .SRCINFO); do gpg --batch -q --keyserver hkps://keyserver.ubuntu.com --recv-keys \"$k\" || :; done; "
+        "for n in 5 10 20 40; do makepkg --nodeps --noconfirm --noprogressbar --verifysource && break; echo \"==> again in $n seconds, from where it stopped\"; sleep $n; done; "
         "makepkg --nodeps --noconfirm --noprogressbar -f", in);
     av[2] = sh;
     run_uid = uid; run_gid = gid;
