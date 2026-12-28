@@ -7604,7 +7604,8 @@ static int fam_mounts(void)
         "    [ ! -d /dev/shm ] || m /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm\n"
         "    [ -d $(sysctl -n compat.linux.emul_path)/usr/lib ] || [ ! -d $r/usr/lib ] || sysctl compat.linux.emul_path=$r >/dev/null;; esac\n"
         "cp /etc/resolv.conf /etc/hosts /etc/localtime $r/etc/ 2>/dev/null\n"
-        "awk -F: '$3 >= 1000 && $3 < 65000' /etc/passwd | while IFS= read -r l; do\n"
+        /* not before its first packages: theirs would not replace this passwd, and nobody would be missing */
+        "[ ! -e $r/usr/lib ] || awk -F: '$3 >= 1000 && $3 < 65000' /etc/passwd | while IFS= read -r l; do\n"
         "    grep -q \"^${l%%:*}:\" $r/etc/passwd 2>/dev/null || echo \"$l\" | sed 's|:[^:]*$|:/bin/sh|' >>$r/etc/passwd; done\n"
         /* their ld.so knows /usr/local/lib from a file OpenBSD's boot scripts make */
         "[ $1 != openbsd ] || [ ! -x $r/sbin/ldconfig ] || $r/sbin/ldconfig $(for d in /usr/lib /usr/X11R6/lib /usr/local/lib; do [ -d $r$d ] && echo $d; done)\n"
