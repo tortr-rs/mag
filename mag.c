@@ -2609,6 +2609,7 @@ static int allow_foreign;
 static struct pkg **forced;
 static int nforced;
 
+static int no_aur;
 static struct pkg *pick(const struct dep *d)
 {
     struct pkg *best = NULL;
@@ -2618,6 +2619,7 @@ static struct pkg *pick(const struct dep *d)
     for (i = lo; i < hi; i++) {
         struct pkg *p = provs[i].p;
         int named, bnamed;
+        if (no_aur && kinds[p->repo] == AUR) continue;
         if (!dep_ok(d, provs[i].ver) || (OTHER(kinds[p->repo]) && !allow_foreign)) continue;
         if (!best) { best = p; continue; }
         named = !strcmp(p->name, d->key); bnamed = !strcmp(best->name, d->key);
@@ -6931,6 +6933,10 @@ static void plan(struct pkg *p, struct list *order, struct list *stack)
                 struct pkg *q = newest(wanted.v[j]);
                 if (q && meets(&d, q->name, q->ver, q->prov)) c = q;
             }
+            /* the AUR only for what no repo has: ffmpeg's sdl2 is sdl2-compat there, and an old sdl2 to build in the AUR */
+            no_aur = 1;
+            if (!c) c = pick(&d);
+            no_aur = 0;
             if (!c && !(c = pick(&d))) {
                 if (!tree) die("%s needs %s, which no repo has", p->name, w.v[i]);
                 say("%s wants %s, which no repo has, building without it", p->name, w.v[i]);
