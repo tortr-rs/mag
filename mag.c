@@ -4978,7 +4978,7 @@ static void build_aur(const struct pkg *p, const char *stage, struct tar *ctl)
     for (i = 0; i < dirs.n; i++) { char *f = fmt("%s/%s", dir, dirs.v[i]); lchown(f, uid, gid); free(f); }
     list_free(&files); list_free(&dirs);
     printf("==> building %s from the AUR in %s\n", p->name, in);
-    sh = fmt("cd '%s' && export PKGEXT=.pkg.tar HOME=$PWD BUILDDIR=$PWD/build PKGDEST=$PWD/out SRCDEST=$PWD/src GNUPGHOME=$PWD/.gnupg && mkdir -p out src .gnupg && chmod 700 .gnupg && "
+    sh = fmt("cd '%s' && export PKGEXT=.pkg.tar.gz HOME=$PWD BUILDDIR=$PWD/build PKGDEST=$PWD/out SRCDEST=$PWD/src GNUPGHOME=$PWD/.gnupg && mkdir -p out src .gnupg && chmod 700 .gnupg && "
         "for k in $(sed -n 's/^[[:space:]]*validpgpkeys = //p' .SRCINFO); do gpg --batch -q --keyserver hkps://keyserver.ubuntu.com --recv-keys \"$k\" || :; done; "
         "makepkg --nodeps --noconfirm --noprogressbar -f", in);
     av[2] = sh;
